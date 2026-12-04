@@ -425,11 +425,49 @@ Ende der Drittanbieter-Lizenzhinweise
 <details>
 <summary>📜 Versionsverlauf / Change Log</summary>
 
-Erste Veröffentlichung
+# PictureChronoSort v6.1
 
-Alle Funktionen sind neu.
+## Neue Features
 
-PictureChronoSort v6.0
+GPS-Ortsabfrage mit 4 Detailstufen
+
+· Stufe 1: Stadt/Dorf + Land
+· Stufe 2: + Ortsteil/Region
+· Stufe 3: + Sehenswürdigkeit/POI oder Straße (POI bevorzugt)
+· Stufe 4: + Sehenswürdigkeit/POI und Straße (falls beide vorhanden)
+· Auswahl der Detailstufe über neue ComboBox im Text/Ort-Dialog
+· Stufenwechsel nach der Abfrage ohne neue Requests möglich (Dict wird pro Datei gespeichert)
+· Neue ComboBox „Tiefe" wird bei „Schnell"-Modus automatisch ausgeblendet
+
+Detaillierter Ortsabfrage-Modus
+
+· Neue Option „Detailliert" fragt jede Datei einzeln bei Nominatim ab (statt einem Treffer für den ganzen Ordner)
+· Warnhinweis mit geschätzter Dauer vor dem Start
+· Live-Fortschritt pro Datei im Dialog (Progressbar + Verlaufs-Log)
+
+
+ ## Verbesserungen
+
+Persistent Cache für Nominatim
+
+· Cache-Datei ~/Library/Application Support/PictureChronoSort/nominatim_cache.json
+· Stufenabhängige Rundung: Stufe 1 ~1 km, Stufe 2 ~100 m, Stufe 3/4 ~10 m
+· Fotos vom selben Ort lösen nur einen Request aus
+· Cache überlebt Programm-Neustarts
+· Alte Cache-Einträge (String-Format) werden automatisch ignoriert
+
+Robustheit
+
+· Fehlendes GPS: Dateien werden im Detail-Modus übersprungen (klarer Log-Eintrag statt falscher Benennung)
+· Abbruch: OK-Button gesperrt, Ansage ertönt
+· Rate-Limit: 1,1 s zwischen Nominatim-Requests (Nominatim-konform)
+
+· Detail-Modus als Standard (statt Schnell)
+· Detailstufe 3 als Standard
+
+—-
+
+# PictureChronoSort v6.0
 
 Erste stabile Version mit vollständigem Funktionsumfang.
 

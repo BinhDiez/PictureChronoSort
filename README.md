@@ -428,6 +428,7 @@ Ende der Drittanbieter-Lizenzhinweise
 # PictureChronoSort v6.1
 
 ## Neue Features
+Drag & Drop eines Quellordners auf Appsymbol im Dock oder das geöffnete Fenster
 
 GPS-Ortsabfrage mit 4 Detailstufen
 

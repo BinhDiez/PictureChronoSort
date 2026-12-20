@@ -57,11 +57,11 @@ from PySide6.QtWidgets import (
     QLineEdit, QPushButton, QFileDialog, QCheckBox,
     QProgressBar, QTextEdit, QMessageBox, QGroupBox, QFormLayout,
     QComboBox, QLabel, QDialog, QDialogButtonBox, QScrollArea, QFrame,
-    QSizePolicy, QGridLayout, QSpinBox, QRadioButton,
+    QSizePolicy, QGridLayout, QSpinBox, QRadioButton,QButtonGroup,
     QTableWidget, QTableWidgetItem, QHeaderView, QLayout,
     QFocusFrame,
 )
-from PySide6.QtCore import QThread, Signal, Qt, QTimer, QEvent
+from PySide6.QtCore import QThread, Signal, Qt, QTimer, QEvent,QObject
 from PySide6.QtGui import QPixmap, QIcon, QColor
 
 try:
@@ -833,15 +833,57 @@ def split_filename_after_stamp(filename: str
 
 
 # -----------------------------------------------------------------------------
-# GPS + Nominatim
+# GPS + Nominatim (nur 1 Treffer für ganzen Ordner) schnell
 # -----------------------------------------------------------------------------
 
+# def exiftool_get_gps(path: Path) -> Optional[Tuple[float, float]]:
+#     """Liest GPS-Koordinaten (lat, lon) in Dezimalgrad.
+#     Nutzt das Composite-Tag GPSPosition, das ExifTool aus allen
+#     verfügbaren Quellen (EXIF, XMP, QuickTime) zusammenbaut.
+#     Funktioniert dadurch auch für JPG/PNG mit XMP-GPS-Daten.
+#     """
+#     try:
+#         r = subprocess.run(
+#             [EXIFTOOL_BIN, "-j", "-s", "-n", "-GPSPosition", str(path)],
+#             capture_output=True, text=True, timeout=10, errors="replace"
+#         )
+#         if r.returncode != 0 or not r.stdout.strip():
+#             return None
+#         data = json.loads(r.stdout)
+#         if not data:
+#             return None
+#         d = data[0]
+#         pos_raw = d.get("GPSPosition")
+#         if not pos_raw:
+#             return None
+#         # GPSPosition mit -n liefert: "50.1234 8.5678"
+#         parts = str(pos_raw).strip().split()
+#         if len(parts) < 2:
+#             return None
+#         try:
+#             lat = float(parts[0])
+#             lon = float(parts[1])
+#         except (ValueError, TypeError):
+#             return None
+#         return (lat, lon)
+#     except Exception:
+#         return None
+
 def exiftool_get_gps(path: Path) -> Optional[Tuple[float, float]]:
-    """Liest GPS-Koordinaten (lat, lon) in Dezimalgrad."""
+    """Liest GPS-Koordinaten (lat, lon) in Dezimalgrad.
+    Fragt mehrere Quellen ab (EXIF, XMP, QuickTime) und nutzt die
+    erste verfügbare. Funktioniert dadurch auch für JPG/PNG mit
+    XMP-GPS-Daten und MOV/MP4 mit QuickTime-GPS.
+    """
     try:
+        # -n = numerische Ausgabe (Dezimalgrad, vorzeichenbehaftet)
+        # -a = alle Duplikate anzeigen (wichtig für XMP vs EXIF)
         r = subprocess.run(
-            [EXIFTOOL_BIN, "-j", "-s", "-GPSLatitude", "-GPSLongitude",
-             "-GPSLatitudeRef", "-GPSLongitudeRef", str(path)],
+            [EXIFTOOL_BIN, "-j", "-s", "-n", "-a",
+             "-GPSLatitude", "-GPSLongitude",
+             "-XMP:GPSLatitude", "-XMP:GPSLongitude",
+             "-QuickTime:GPSCoordinates",
+             str(path)],
             capture_output=True, text=True, timeout=10, errors="replace"
         )
         if r.returncode != 0 or not r.stdout.strip():
@@ -850,66 +892,31 @@ def exiftool_get_gps(path: Path) -> Optional[Tuple[float, float]]:
         if not data:
             return None
         d = data[0]
-        lat_raw = d.get("GPSLatitude")
-        lon_raw = d.get("GPSLongitude")
-        if lat_raw is None or lon_raw is None:
-            return None
-        lat = _parse_gps_value(lat_raw)
-        lon = _parse_gps_value(lon_raw)
-        if lat is None or lon is None:
-            return None
-        lat_ref = str(d.get("GPSLatitudeRef", "N")).upper()
-        lon_ref = str(d.get("GPSLongitudeRef", "E")).upper()
-        if lat_ref.startswith("S"):
-            lat = -abs(lat)
-        if lon_ref.startswith("W"):
-            lon = -abs(lon)
-        return (lat, lon)
+
+        # 1) EXIF-GPS (funktioniert für HEIC und die meisten JPGs)
+        lat = d.get("GPSLatitude")
+        lon = d.get("GPSLongitude")
+        if lat is not None and lon is not None:
+            return (float(lat), float(lon))
+
+        # 2) XMP-GPS (Fallback für JPG/PNG mit XMP-Metadaten)
+        lat = d.get("XMP:GPSLatitude")
+        lon = d.get("XMP:GPSLongitude")
+        if lat is not None and lon is not None:
+            return (float(lat), float(lon))
+
+        # 3) QuickTime-GPS (MOV/MP4)
+        qt = d.get("QuickTime:GPSCoordinates")
+        if qt:
+            # Format: "50.1234, 8.5678" oder "50 deg 7' 24.24\" N, ..."
+            import re as _re
+            nums = _re.findall(r"[-+]?\d*\.?\d+", str(qt))
+            if len(nums) >= 2:
+                return (float(nums[0]), float(nums[1]))
+
+        return None
     except Exception:
         return None
-
-
-def _parse_gps_value(val) -> Optional[float]:
-    """Konvertiert einen GPS-Wert in Dezimalgrad. Akzeptiert:
-    - float/int (bereits Dezimalgrad)
-    - '52 deg 30' 15.00" N' (String)
-    - dict mit deg/min/sec
-    """
-    if val is None:
-        return None
-    if isinstance(val, (int, float)):
-        return float(val)
-    if isinstance(val, dict):
-        try:
-            d = float(val.get("deg", 0))
-            m = float(val.get("min", 0))
-            s = float(val.get("sec", 0))
-            return d + m / 60.0 + s / 3600.0
-        except Exception:
-            return None
-    s = str(val).strip()
-    if not s:
-        return None
-    try:
-        return float(s)
-    except ValueError:
-        pass
-    # "52 deg 30' 15.00\""
-    m = re.match(
-        r"(-?\d+(?:\.\d+)?)\s*(?:deg|°)?\s*"
-        r"(?:(\d+(?:\.\d+)?)\s*')?\s*"
-        r"(?:(\d+(?:\.\d+)?)\s*\")?", s)
-    if m:
-        try:
-            d = float(m.group(1))
-            mm = float(m.group(2)) if m.group(2) else 0.0
-            ss = float(m.group(3)) if m.group(3) else 0.0
-            sign = -1 if d < 0 else 1
-            return sign * (abs(d) + mm / 60.0 + ss / 3600.0)
-        except Exception:
-            return None
-    return None
-
 
 def nominatim_reverse(lat: float, lon: float,
                       user_agent: str = "PictureChronoSort/6.0") -> Optional[str]:
@@ -938,6 +945,448 @@ def nominatim_reverse(lat: float, lon: float,
     except Exception as e:
         logger.warning(f"Nominatim-Fehler: {e}")
         return None
+
+
+# -----------------------------------------------------------------------------
+# Nominatim — detaillierte Ortsnamen (3 Stufen)
+# -----------------------------------------------------------------------------
+
+# Rundung für den persistenten Cache: pro Stufe unterschiedlich.
+# Stufe 1: ~1 km (Stadt), Stufe 2: ~100 m (Ortsteil), Stufe 3: ~10 m (POI)
+_CACHE_ROUND_BY_LEVEL = {1: 2, 2: 3, 3: 4, 4: 4}
+_ZOOM_BY_LEVEL = {1: 10, 2: 14, 3: 18, 4: 18}
+
+
+def nominatim_reverse_detailed(
+    lat: float,
+    lon: float,
+    level: int = 1,
+    user_agent: str = "PictureChronoSort/6.0",
+) -> Optional[Dict[str, str]]:
+    """Fragt Nominatim mit dem passenden zoom-Level ab und liefert ein Dict:
+        {"level1": "...", "level2": "...", "level3": "..."}
+    Je nach gewünschter Stufe sind nur die entsprechenden Keys gefüllt.
+    Gibt None zurück, wenn kein sinnvoller Ortsname ermittelbar ist.
+    """
+    if not URLLIB_AVAILABLE:
+        return None
+    zoom = _ZOOM_BY_LEVEL.get(level, 10)
+    try:
+        url = (
+            "https://nominatim.openstreetmap.org/reverse?"
+            f"format=jsonv2&lat={lat:.6f}&lon={lon:.6f}"
+            f"&zoom={zoom}&addressdetails=1&accept-language=de"
+        )
+        req = urllib.request.Request(url, headers={"User-Agent": user_agent})
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+    except Exception as e:
+        logger.warning(f"Nominatim-Fehler (Level {level}): {e}")
+        return None
+
+    return _parse_detailed_address(data, level)
+
+
+def _parse_detailed_address(
+    data: Dict[str, Any], level: int
+) -> Optional[Dict[str, str]]:
+    """Baut aus einer Nominatim-Antwort die Stufen zusammen.
+
+    - level1: Stadt/Dorf + Land
+    - level2: + Ortsteil/Region
+    - level3: + POI ODER Straße (POI bevorzugt)
+    - level4: + POI UND Straße (falls beide vorhanden)
+    """
+    addr = data.get("address", {}) or {}
+    osm_class = str(data.get("class", "")).lower()
+    osm_type = str(data.get("type", "")).lower()
+
+    # ---- Stufe 1 ----
+    city = None
+    for key in ("city", "town", "village", "municipality"):
+        if addr.get(key):
+            city = str(addr[key]).strip()
+            break
+    country = str(addr.get("country", "")).strip()
+    road = str(addr.get("road", "")).strip()
+
+    if city and country:
+        level1 = f"{city}, {country}"
+    elif city:
+        level1 = city
+    elif country:
+        level1 = country
+    else:
+        level1 = str(data.get("name", "")).strip()
+
+    result: Dict[str, str] = {"level1": level1}
+    if level < 2:
+        return result if level1 else None
+
+    # ---- Stufe 2 ----
+    district = None
+    for key in ("suburb", "city_district", "borough", "district",
+                "neighbourhood", "quarter"):
+        if addr.get(key):
+            district = str(addr[key]).strip()
+            break
+
+    level2 = level1
+    if district and district != city:
+        if city and country:
+            level2 = f"{district}, {city}, {country}"
+        elif city:
+            level2 = f"{district}, {city}"
+        elif country:
+            level2 = f"{district}, {country}"
+        else:
+            level2 = district
+    result["level2"] = level2
+    if level < 3:
+        return result if level2 else None
+
+    # ---- Stufe 3: POI ODER Straße ----
+    poi_classes = {"tourism", "amenity", "historic", "leisure",
+                   "shop", "office", "craft", "man_made"}
+    poi_name = str(data.get("name", "")).strip()
+    is_poi = (
+        osm_class in poi_classes
+        or osm_type in ("attraction", "museum", "monument", "memorial",
+                        "viewpoint", "hotel", "restaurant", "cafe",
+                        "bar", "pub", "aerodrome", "station")
+    )
+
+    valid_poi = (is_poi and poi_name and poi_name != city
+                 and len(poi_name) > 2)
+    valid_road = (road and road != city)
+
+    # Stufe 3: POI bevorzugt, sonst Straße, sonst Stufe 2
+    place3 = ""
+    if valid_poi:
+        place3 = poi_name
+    elif valid_road:
+        place3 = road
+
+    if place3:
+        if city and country:
+            level3 = f"{place3}, {city}, {country}"
+        elif city:
+            level3 = f"{place3}, {city}"
+        elif country:
+            level3 = f"{place3}, {country}"
+        else:
+            level3 = place3
+    else:
+        level3 = level2
+    result["level3"] = level3
+    if level < 4:
+        return result if level3 else None
+
+    # ---- Stufe 4: POI UND Straße (wenn beide vorhanden) ----
+    if valid_poi and valid_road:
+        if city and country:
+            level4 = f"{poi_name}, {road}, {city}, {country}"
+        elif city:
+            level4 = f"{poi_name}, {road}, {city}"
+        elif country:
+            level4 = f"{poi_name}, {road}, {country}"
+        else:
+            level4 = f"{poi_name}, {road}"
+    else:
+        # Fallback: gleiches Ergebnis wie Stufe 3
+        level4 = level3
+    result["level4"] = level4
+
+    return result if level4 else None
+
+def _pick_level_name(
+    info: Optional[Dict[str, str]], level: int
+) -> str:
+    """Wählt aus dem Dict den Namen für die gewünschte Stufe.
+    Fällt automatisch auf die nächstniedrigere verfügbare Stufe zurück.
+    """
+    if not info:
+        return ""
+    for lv in (level, 3, 2, 1):
+        val = info.get(f"level{lv}", "")
+        if val:
+            return val
+    return ""
+
+
+# -----------------------------------------------------------------------------
+# GPS + Nominatim — Detaillierte Ort-Ermittlung (pro Datei)
+# -----------------------------------------------------------------------------
+
+# Nominatim-Nutzungsbedingungen: max. 1 Request/Sekunde
+NOMINATIM_MIN_INTERVAL = 1.1  # Sekunden (etwas Puffer)
+
+
+def collect_gps_places_per_file(
+    files: List[Path],
+    on_progress=None,
+    on_file_status=None,
+    cancel_check=None,
+) -> Dict[Path, Optional[str]]:
+    """Fragt für jede Datei einzeln den Ortsnamen ab.
+
+    - Respektiert Nominatim-Rate-Limit (1 Request/Sek.).
+    - Cacht identische Koordinaten (gerundet), um Requests zu sparen,
+      aber meldet trotzdem jede Datei einzeln zurück.
+    - on_progress(processed, total, status_text)
+    - on_file_status(file_path, place, cached: bool, elapsed: float)
+    - cancel_check() -> bool
+    """
+    result: Dict[Path, Optional[str]] = {}
+    coord_cache: Dict[Tuple[float, float], Optional[str]] = {}
+    total = len(files)
+    if total == 0:
+        return result
+
+    last_request_time = 0.0
+    processed = 0
+    requests_done = 0
+    cache_hits = 0
+
+    for f in files:
+        if cancel_check and cancel_check():
+            logger.info("Ort-Abfrage abgebrochen durch Benutzer.")
+            break
+
+        t0 = time.monotonic()
+        place: Optional[str] = None
+        cached = False
+
+        gps = None
+        try:
+            gps = exiftool_get_gps(f)
+        except Exception:
+            gps = None
+
+        if gps is None:
+            result[f] = None
+            processed += 1
+            if on_progress:
+                on_progress(processed, total,
+                            f"{processed}/{total} — kein GPS")
+            if on_file_status:
+                on_file_status(f, None, False, time.monotonic() - t0)
+            continue
+
+        key = (round(gps[0], 3), round(gps[1], 3))
+
+        if key in coord_cache:
+            place = coord_cache[key]
+            cached = True
+            cache_hits += 1
+        else:
+            # Rate-Limit einhalten
+            now = time.monotonic()
+            delta = now - last_request_time
+            if delta < NOMINATIM_MIN_INTERVAL:
+                wait = NOMINATIM_MIN_INTERVAL - delta
+                # abbrechbar warten
+                wait_until = now + wait
+                while time.monotonic() < wait_until:
+                    if cancel_check and cancel_check():
+                        break
+                    time.sleep(0.05)
+            if cancel_check and cancel_check():
+                logger.info("Ort-Abfrage abgebrochen durch Benutzer.")
+                break
+
+            if on_progress:
+                on_progress(processed, total,
+                            f"{processed + 1}/{total} — frage Nominatim "
+                            f"({gps[0]:.4f}, {gps[1]:.4f})…")
+            place = nominatim_reverse(gps[0], gps[1])
+            last_request_time = time.monotonic()
+            requests_done += 1
+            coord_cache[key] = place
+
+        result[f] = place
+        processed += 1
+        elapsed = time.monotonic() - t0
+        if on_progress:
+            tag = " (Cache)" if cached else ""
+            on_progress(processed, total,
+                        f"{processed}/{total} — {place or 'unbekannt'}{tag}")
+        if on_file_status:
+            on_file_status(f, info, cached, elapsed)
+
+    logger.info(
+        f"Ort-Abfrage abgeschlossen: {processed}/{total} Dateien, "
+        f"{requests_done} Nominatim-Requests, {cache_hits} Cache-Treffer")
+    return result
+
+# -----------------------------------------------------------------------------
+# Nominatim-Cache (persistent, JSON)
+# -----------------------------------------------------------------------------
+"""Hinweis:
+    Ähnliche Koordinaten werden nicht mehrfach abgefragt. Dafür runde ich auf 2 Dezimalstellen (~1 km) für den Cache-Key, nicht nur auf 3 (~100 m). Das reduziert Requests drastisch, ohne die Ortsgenauigkeit zu stark zu verwässern. Für Städtenamen ist 1 km mehr als ausreichend.
+
+    Vorteile:
+
+    · Fotos vom selben Ort (innerhalb ~1 km) lösen nur einen Request aus.
+    · Der Cache überlebt Programm-Neustarts.
+    · Bei erneutem Testen im selben Ordner: 0 Requests.
+    · Der cache_dirty-Flag verhindert unnötige Schreibvorgänge, wenn nichts Neues dazukam.
+
+    Dateiort: ~/Library/Application Support/PictureChronoSort/nominatim_cache.json
+"""
+
+CACHE_FILE = APP_DATA_DIR / "nominatim_cache.json"
+# Rundung für den persistenten Cache: 2 Dezimalstellen ≈ 1 km
+# (Nominatim zoom=10 liefert Stadt-Namen — 1 km ist mehr als genug)
+_CACHE_ROUND = 2
+
+
+def _load_coord_cache() -> Dict[str, Optional[str]]:
+    """Lädt den persistenten Nominatim-Cache (Koordinaten → Ortsname)."""
+    try:
+        if CACHE_FILE.exists():
+            with open(CACHE_FILE, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+            if isinstance(data, dict):
+                return data
+    except Exception as e:
+        logger.warning(f"Cache-Laden fehlgeschlagen: {e}")
+    return {}
+
+
+def _save_coord_cache(cache: Dict[str, Optional[str]]) -> None:
+    """Schreibt den persistenten Nominatim-Cache."""
+    try:
+        CACHE_FILE.parent.mkdir(parents=True, exist_ok=True)
+        with open(CACHE_FILE, "w", encoding="utf-8") as fh:
+            json.dump(cache, fh, ensure_ascii=False, indent=1)
+    except Exception as e:
+        logger.warning(f"Cache-Speichern fehlgeschlagen: {e}")
+
+
+def _cache_key_for_level(lat: float, lon: float, level: int) -> str:
+    """Cache-Key mit stufenabhängiger Rundung."""
+    rnd = _CACHE_ROUND_BY_LEVEL.get(level, 2)
+    return f"{round(lat, rnd)},{round(lon, rnd)}"
+
+
+def collect_gps_places_per_file(
+    files: List[Path],
+    level: int = 1,
+    on_progress=None,
+    on_file_status=None,
+    cancel_check=None,
+) -> Dict[Path, Optional[Dict[str, str]]]:
+    """Fragt für jede Datei einzeln den Ortsnamen ab — mit Stufen.
+
+    - level=1: nur Stadt + Land
+    - level=2: + Ortsteil/Region
+    - level=3: + POI (Fallback auf 2/1)
+
+    Rate-Limit: 1 Request/Sek. Stufenabhängiger Cache (~1 km bei 1,
+    ~100 m bei 2, ~10 m bei 3).
+    """
+    result: Dict[Path, Optional[Dict[str, str]]] = {}
+    total = len(files)
+    if total == 0:
+        return result
+
+    disk_cache = _load_coord_cache()
+    mem_cache: Dict[Tuple[float, float], Optional[Dict[str, str]]] = {}
+
+    # Disk-Cache-Einträge laden — Format ist jetzt: "key": {"levelN": ...}
+    # (Alte Einträge mit String-Werten werden ignoriert.)
+    for k, v in disk_cache.items():
+        try:
+            lat_s, lon_s = k.split(",")
+            key = (float(lat_s), float(lon_s))
+            if isinstance(v, dict):
+                mem_cache[key] = v
+        except Exception:
+            continue
+
+    last_request_time = 0.0
+    processed = 0
+    requests_done = 0
+    cache_hits = 0
+    cache_dirty = False
+
+    for f in files:
+        if cancel_check and cancel_check():
+            logger.info("Ort-Abfrage abgebrochen durch Benutzer.")
+            break
+
+        t0 = time.monotonic()
+        info: Optional[Dict[str, str]] = None
+        cached = False
+
+        try:
+            gps = exiftool_get_gps(f)
+        except Exception:
+            gps = None
+
+        if gps is None:
+            result[f] = None
+            processed += 1
+            if on_progress:
+                on_progress(processed, total,
+                            f"{processed}/{total} — kein GPS")
+            if on_file_status:
+                on_file_status(f, None, False, time.monotonic() - t0)
+            continue
+
+        lat, lon = gps
+        rnd = _CACHE_ROUND_BY_LEVEL.get(level, 2)
+        key = (round(lat, rnd), round(lon, rnd))
+
+        if key in mem_cache:
+            info = mem_cache[key]
+            cached = True
+            cache_hits += 1
+        else:
+            now = time.monotonic()
+            delta = now - last_request_time
+            if delta < NOMINATIM_MIN_INTERVAL:
+                wait_until = now + (NOMINATIM_MIN_INTERVAL - delta)
+                while time.monotonic() < wait_until:
+                    if cancel_check and cancel_check():
+                        break
+                    time.sleep(0.05)
+            if cancel_check and cancel_check():
+                logger.info("Ort-Abfrage abgebrochen durch Benutzer.")
+                break
+
+            if on_progress:
+                on_progress(processed, total,
+                            f"{processed + 1}/{total} — frage Nominatim "
+                            f"Stufe {level} ({lat:.4f}, {lon:.4f})…")
+            info = nominatim_reverse_detailed(lat, lon, level=level)
+            last_request_time = time.monotonic()
+            requests_done += 1
+            mem_cache[key] = info
+            disk_cache[_cache_key_for_level(lat, lon, level)] = info
+            cache_dirty = True
+
+        result[f] = info
+        processed += 1
+        elapsed = time.monotonic() - t0
+        display = _pick_level_name(info, level) if info else ""
+        if on_progress:
+            tag = " (Cache)" if cached else ""
+            on_progress(processed, total,
+                        f"{processed}/{total} — "
+                        f"{display or 'unbekannt'}{tag}")
+        if on_file_status:
+            on_file_status(f, info, cached, elapsed)
+
+    if cache_dirty:
+        _save_coord_cache(disk_cache)
+
+    logger.info(
+        f"Ort-Abfrage abgeschlossen: {processed}/{total} Dateien, "
+        f"{requests_done} Nominatim-Requests, {cache_hits} Cache-Treffer, "
+        f"Stufe {level}")
+    return result
 
 
 # -----------------------------------------------------------------------------
@@ -1131,6 +1580,22 @@ def apply_datetime_correction(old_dt: datetime,
         final = intermediate
     return final, None
 
+# -----------------------------------------------------------------------------
+# Sprachausgabe
+# -----------------------------------------------------------------------------
+
+import subprocess as _sp
+def _say_async(text: str):
+    """Spricht den Text asynchron via macOS-`say`. Fehler werden
+    stillschweigend ignoriert (z. B. auf Linux/Windows)."""
+    if sys.platform != "darwin":
+        return
+    try:
+        # Kein wait() — wir wollen die GUI nicht blockieren.
+        _sp.Popen(["/usr/bin/say", text],
+                  stdout=_sp.DEVNULL, stderr=_sp.DEVNULL)
+    except Exception:
+        pass
 
 # -----------------------------------------------------------------------------
 # RunLogger
@@ -1268,7 +1733,8 @@ class FileOrganizer:
                  use_aae=True, remove_livephoto_movs=False,
                  dup_action="skip", dup_folder=None,
                  mode="organize", run_logger=None,
-                 keep_filename_text=True):
+                 keep_filename_text=True,
+                 use_day_folders: bool = False):
         self.source_dir = source_dir
         self.dest_dir = dest_dir
         self.dry_run = dry_run
@@ -1282,6 +1748,7 @@ class FileOrganizer:
         self.mode = mode
         self.run_logger = run_logger
         self.keep_filename_text = keep_filename_text
+        self.use_day_folders = use_day_folders
         self.stats = {
             "total": 0, "processed": 0, "skipped_no_date": 0,
             "duplicates_detected": 0, "duplicates_removed": 0,
@@ -1293,10 +1760,13 @@ class FileOrganizer:
             "text_set": 0, "text_skipped": 0,
             "cleaned_xptitle": 0, "cleaned_image_description": 0,
             "cleaned_none": 0,
+            "day_folders_created": 0,
         }
         self.hashes: Dict[str, Path] = {}
         self._planned_targets: set = set()
         self._base_counters: Dict[str, int] = {}
+        self._day_folders_seen: set = set()
+
 
     def _active_exts(self) -> set:
         exts = set(SUPPORTED_EXTS)
@@ -1578,17 +2048,25 @@ class FileOrganizer:
             logger.info(
                 f"  -> [DRY-RUN] ({date_source})\n"
                 f"     Original: {file_path.name}\n"
-                f"     Ziel:     {target_path.name}")
+                f"     Ziel:     {target_path.parent.name}/{target_path.name}")
             logger.info("-" * 60)
         else:
             try:
                 target_path.parent.mkdir(parents=True, exist_ok=True)
+
+                # Tagesordner-Zähler (nur einmal pro Ordner)
+                if self.use_day_folders:
+                    day_key = str(target_path.parent)
+                    if day_key not in self._day_folders_seen:
+                        self._day_folders_seen.add(day_key)
+                        self.stats["day_folders_created"] += 1
+
                 shutil.move(str(file_path), str(target_path))
                 _, msg = MacTimestampSetter.set_timestamps(target_path, capture_dt)
                 logger.info(
                     f"  -> ({date_source})\n"
                     f"     Original: {file_path.name}\n"
-                    f"     Neu:      {target_path.name}\n"
+                    f"     Neu:      {target_path.parent.name}/{target_path.name}\n"
                     f"     Zeitstempel: {msg}")
                 logger.info("-" * 60)
                 if self.run_logger:
@@ -1802,6 +2280,12 @@ class FileOrganizer:
         year_dir = self.dest_dir / f"{dt.year}"
         month_dir = year_dir / f"{dt.year}-{dt.month:02d}"
 
+        # Optionaler Tages-Unterordner: JJJJ-MM-TT
+        if self.use_day_folders:
+            day_dir = month_dir / f"{dt.year}-{dt.month:02d}-{dt.day:02d}"
+        else:
+            day_dir = month_dir
+
         # Vorhandenen Text übernehmen — NUR wenn die Option aktiv ist
         base_stem = dt.strftime("%Y-%m-%d_%H%M%S")
         existing_text = self._get_text_to_keep(original)
@@ -1814,7 +2298,6 @@ class FileOrganizer:
             norm_original = re.sub(r"\s+", " ", original.stem.strip()).lower()
             if norm_existing not in norm_original:
                 base_stem = f"{base_stem} {existing_text}"
-
 
             # 2. Priorität: Text aus aktuellem Dateinamen
             if not existing_text:
@@ -1832,7 +2315,7 @@ class FileOrganizer:
             base_stem = f"{base_stem} {existing_text}"
 
         new_name = f"{base_stem}{original.suffix.lower()}"
-        return month_dir / new_name
+        return day_dir / new_name
 
     def _resolve_collision(self, target_path, base_name=""):
         counter = self._base_counters.get(base_name, 0)
@@ -2102,6 +2585,7 @@ class FileOrganizer:
                           keep_old_text: bool = False,
                           keep_meaningful_original: bool = False,
                           keep_filename_text: bool = True,
+                          per_file_places: Optional[Dict[str, str]] = None,
                           progress_callback=None,
                           eta_callback=None,
                           cancel_check=None,
@@ -2109,18 +2593,31 @@ class FileOrganizer:
         """Setzt einen Text nach dem Zeitstempel.
 
         Verhalten:
-          - Datei hat Standard-Zeitstempel: Text wird nach Zeitstempel
-            gesetzt, alles davor (alter Text, Originalname) wird nach
-            den Regeln behandelt.
-          - Datei hat keinen Standard-Zeitstempel: wird übersprungen
-            (mit Warnung), weil der Zeitstempel fehlt.
+        - Datei hat Standard-Zeitstempel: Text wird nach Zeitstempel
+          gesetzt, alles davor (alter Text, Originalname) wird nach
+          den Regeln behandelt.
+        - Datei hat keinen Standard-Zeitstempel: wird übersprungen.
+        - per_file_places: optionale Zuordnung {dateipfad: ort}.
+          Ist dieser Parameter NICHT None (= Detail-Modus aktiv), wird
+          für jede Datei der zugeordnete Ort verwendet. Fehlt der Ort
+          oder ist er leer, wird die Datei übersprungen.
+          Ist der Parameter None (= Schnell-Modus), wird für alle
+          Dateien der globale `text` verwendet.
         """
+        detail_mode = per_file_places is not None
+
         sanitized = sanitize_text_for_filename(text)
-        if not sanitized:
+        if not detail_mode and not sanitized:
             logger.warning("Leerer Text — nichts zu tun.")
             return
 
-        logger.info(f"Text für Dateinamen: '{sanitized}'")
+        if detail_mode:
+            logger.info(
+                f"Text-Modus: DETAIL (pro Datei) — "
+                f"{len(per_file_places)} Ort-Einträge")
+        else:
+            logger.info(f"Text-Modus: SCHNELL — globaler Text "
+                        f"'{sanitized}'")
         logger.info(f"Alten Text behalten: "
                     f"{'JA' if keep_old_text else 'NEIN'}")
         logger.info(f"Originalnamen anzeigen (falls sinnvoll): "
@@ -2144,9 +2641,75 @@ class FileOrganizer:
             if file_callback:
                 file_callback(i, len(files))
 
+            # Pro-Datei-Text bestimmen
+            if detail_mode:
+                place = per_file_places.get(str(f), "")
+                if not place:
+                    self.stats["text_skipped"] += 1
+                    logger.warning(
+                        f"  ⊘ Übersprungen\n"
+                        f"     Datei: {f.name}\n"
+                        f"     Grund: kein Ort ermittelt")
+                    logger.info("-" * 60)
+                    if self.run_logger:
+                        self.run_logger.add_failure("no_place", {
+                            "path": str(f),
+                            "message": "Kein Ort ermittelt",
+                        })
+                    done += 1
+                    self.stats["processed"] = done
+                    # Fortschritt trotzdem weiterzählen
+                    now = time.monotonic()
+                    if now - last_update >= 0.1 or i == len(files):
+                        last_update = now
+                        elapsed = now - t_start
+                        rate = done / elapsed if elapsed > 0 else 0
+                        remaining = ((len(files) - done) / rate
+                                     if rate > 0 else 0)
+                        if progress_callback:
+                            progress_callback(
+                                int(done / len(files) * 100))
+                        if eta_callback:
+                            eta_callback(done, len(files), elapsed,
+                                         rate, remaining)
+                    continue
+                file_text = sanitize_text_for_filename(place)
+                if not file_text:
+                    # Ort bestand nur aus Sonderzeichen o. Ä.
+                    self.stats["text_skipped"] += 1
+                    logger.warning(
+                        f"  ⊘ Übersprungen\n"
+                        f"     Datei: {f.name}\n"
+                        f"     Grund: Ort nicht verwendbar "
+                        f"(nach Bereinigung leer)")
+                    logger.info("-" * 60)
+                    if self.run_logger:
+                        self.run_logger.add_failure("no_place", {
+                            "path": str(f),
+                            "message": "Ort nach Bereinigung leer",
+                        })
+                    done += 1
+                    self.stats["processed"] = done
+                    now = time.monotonic()
+                    if now - last_update >= 0.1 or i == len(files):
+                        last_update = now
+                        elapsed = now - t_start
+                        rate = done / elapsed if elapsed > 0 else 0
+                        remaining = ((len(files) - done) / rate
+                                     if rate > 0 else 0)
+                        if progress_callback:
+                            progress_callback(
+                                int(done / len(files) * 100))
+                        if eta_callback:
+                            eta_callback(done, len(files), elapsed,
+                                         rate, remaining)
+                    continue
+            else:
+                file_text = sanitized
+
             try:
                 self._process_add_text(
-                    f, sanitized, keep_old_text,
+                    f, file_text, keep_old_text,
                     keep_meaningful_original, keep_filename_text,
                 )
             except Exception as e:
@@ -2164,11 +2727,13 @@ class FileOrganizer:
                 last_update = now
                 elapsed = now - t_start
                 rate = done / elapsed if elapsed > 0 else 0
-                remaining = (len(files) - done) / rate if rate > 0 else 0
+                remaining = ((len(files) - done) / rate
+                             if rate > 0 else 0)
                 if progress_callback:
                     progress_callback(int(done / len(files) * 100))
                 if eta_callback:
-                    eta_callback(done, len(files), elapsed, rate, remaining)
+                    eta_callback(done, len(files), elapsed,
+                                 rate, remaining)
 
     def _process_add_text(self, f: Path, text: str,
                           keep_old_text: bool,
@@ -2491,7 +3056,8 @@ class OrganizerWorker(QThread):
                  fix_data: Optional[Dict[str, Any]] = None,
                  text_data: Optional[Dict[str, Any]] = None,
                  clean_data: Optional[Dict[str, Any]] = None,
-                 keep_filename_text: bool = True):
+                 keep_filename_text: bool = True,
+                 use_day_folders: bool = False):
         super().__init__()
         self.source_dir = source_dir
         self.dest_dir = dest_dir
@@ -2509,6 +3075,7 @@ class OrganizerWorker(QThread):
         self.text_data = text_data or {}
         self.clean_data = clean_data or {}
         self.keep_filename_text = keep_filename_text
+        self.use_day_folders = use_day_folders
         self._cancel = False
 
     def cancel(self):
@@ -2568,18 +3135,14 @@ class OrganizerWorker(QThread):
                                   f"{'DRY-RUN' if self.dry_run else 'ECHTER LAUF'}")
             self.log_message.emit(f"AAE mit archivieren: "
                                   f"{'JA' if self.use_aae else 'NEIN'}")
+            if self.mode == "organize":
+                self.log_message.emit(
+                    f"Tages-Unterordner: "
+                    f"{'JA (JJJJ-MM-TT)' if self.use_day_folders else 'NEIN'}")
             self.log_message.emit(f"Quelle: {self.source_dir}")
             self.log_message.emit(f"Ziel:   {self.dest_dir}")
             self.log_message.emit(f"Start:  {start_time.strftime('%Y-%m-%d %H:%M:%S')}")
             self.log_message.emit("-" * 60)
-
-            organizer = FileOrganizer(
-                self.source_dir, self.dest_dir, self.dry_run,
-                self.use_fs_fallback, self.use_filename_parser,
-                self.use_live_photo, self.use_aae, self.remove_lp_movs,
-                self.dup_action, self.dup_folder, self.mode, run_logger,
-                keep_filename_text=self.keep_filename_text,
-            )
 
             def on_phase(msg, cur, total):
                 self.phase_updated.emit(f"Phase {cur}/{total}: {msg}")
@@ -2595,6 +3158,22 @@ class OrganizerWorker(QThread):
 
             def on_file(current, total):
                 self.file_counter.emit(current, total)
+
+            organizer = FileOrganizer(
+                self.source_dir, self.dest_dir,
+                dry_run=self.dry_run,
+                use_fs_date_fallback=self.use_fs_fallback,
+                use_filename_parser=self.use_filename_parser,
+                use_live_photo=self.use_live_photo,
+                use_aae=self.use_aae,
+                remove_livephoto_movs=self.remove_lp_movs,
+                dup_action=self.dup_action,
+                dup_folder=self.dup_folder,
+                mode=self.mode,
+                run_logger=run_logger,
+                keep_filename_text=self.keep_filename_text,
+                use_day_folders=self.use_day_folders,
+            )
 
             if self.mode == "fix_capture_date":
                 fd = self.fix_data
@@ -2632,12 +3211,20 @@ class OrganizerWorker(QThread):
                 )
             elif self.mode == "add_text":
                 td = self.text_data
+                per_file = td.get("per_file_places")
+                mode_txt = ("DETAIL (pro Datei, "
+                            f"{len(per_file)} Orte)"
+                            if per_file is not None
+                            else "SCHNELL (global)")
                 logger.info(
-                    f"Text-Modus: Text='{td.get('text', '')}' "
-                    f"| Alten Text behalten: "
+                    f"Text-Modus: Text='{td.get('text', '')}' | "
+                    f"{mode_txt} | "
+                    f"Alten Text behalten: "
                     f"{'JA' if td.get('keep_old_text', False) else 'NEIN'} "
                     f"| Originalname anzeigen: "
-                    f"{'JA' if td.get('keep_meaningful_original', False) else 'NEIN'}")
+                    f"{'JA' if td.get('keep_meaningful_original', False) else 'NEIN'}"
+                    f"Text-Modus: Text='{td.get('text', '')}' | "
+                    f"Level: {td.get('level') or 'global'} | ...")
                 logger.info("-" * 60)
                 organizer.add_text_to_names(
                     text=td.get("text", ""),
@@ -2645,6 +3232,7 @@ class OrganizerWorker(QThread):
                     keep_meaningful_original=td.get(
                         "keep_meaningful_original", False),
                     keep_filename_text=td.get("keep_filename_text", True),
+                    per_file_places=per_file,   # None bleibt None
                     progress_callback=self.progress_updated.emit,
                     eta_callback=on_eta,
                     cancel_check=lambda: self._cancel,
@@ -2668,13 +3256,6 @@ class OrganizerWorker(QThread):
                     file_callback=on_file,
                 )
             else:
-                organizer.scan_and_process(
-                    progress_callback=self.progress_updated.emit,
-                    phase_callback=on_phase,
-                    eta_callback=on_eta,
-                    cancel_check=lambda: self._cancel,
-                    file_callback=on_file,
-                )
                 organizer.scan_and_process(
                     progress_callback=self.progress_updated.emit,
                     phase_callback=on_phase,
@@ -2731,6 +3312,7 @@ class OrganizerWorker(QThread):
                 "remove_lp_mov": self.remove_lp_movs,
                 "dup_action": self.dup_action, "mode": self.mode,
                 "internal": self.internal_source,
+                "use_day_folders": self.use_day_folders,
             }
             run_logger.finalize(s, config, start_time, end_time, diagnostics)
             self.log_message.emit(f"Run-Log:    {run_logger.main_path}")
@@ -3273,6 +3855,19 @@ class MessageDialog(QDialog):
         except Exception:
             return hex_color
 
+    @staticmethod
+    def show_confirm(parent, title: str, text: str) -> bool:
+        """Zeigt einen Ja/Nein-Dialog und gibt True bei Ja zurück."""
+        box = QMessageBox(parent)
+        box.setWindowTitle(title)
+        box.setTextFormat(Qt.TextFormat.RichText)
+        box.setText(text)
+        box.setIcon(QMessageBox.Icon.Question)
+        box.setStandardButtons(
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
+        box.setDefaultButton(QMessageBox.StandardButton.No)
+        return box.exec() == QMessageBox.StandardButton.Yes
+
     def _on_button(self, key: str):
         if key == "log":
             try:
@@ -3505,11 +4100,75 @@ def make_styled_buttons_row(parent_dialog, buttons_spec, ok_callback=None):
 # Info-Dialog
 # -----------------------------------------------------------------------------
 
-APP_VERSION = "6.0"
+APP_VERSION = "6.1"
 APP_COPYRIGHT = "© 2026 BinhDiez"
 GITHUB_REPO = "BinhDiez/PictureChronoSort"
 
+"""Changelog
+    Version 6.1
+        Change Log — PictureChronoSort v6.1
 
+        Neue Features
+
+        GPS-Ortsabfrage mit 4 Detailstufen
+
+        · Stufe 1: Stadt/Dorf + Land
+        · Stufe 2: + Ortsteil/Region
+        · Stufe 3: + Sehenswürdigkeit/POI oder Straße (POI bevorzugt)
+        · Stufe 4: + Sehenswürdigkeit/POI und Straße (falls beide vorhanden)
+        · Auswahl der Detailstufe über neue ComboBox im Text/Ort-Dialog
+        · Stufenwechsel nach der Abfrage ohne neue Requests möglich (Dict wird pro Datei gespeichert)
+        · Neue ComboBox „Tiefe" wird bei „Schnell"-Modus automatisch ausgeblendet
+
+        Detaillierter Ortsabfrage-Modus
+
+        · Neue Option „Detailliert" fragt jede Datei einzeln bei Nominatim ab (statt einem Treffer für den ganzen Ordner)
+        · Warnhinweis mit geschätzter Dauer vor dem Start
+        · Live-Fortschritt pro Datei im Dialog (Progressbar + Verlaufs-Log)
+        · Akustische Rückmeldung via macOS say (Screenreader-freundlich)
+        · Explizite Bestätigung vor dem Start der detaillierten Abfrage
+        · OK-Button wird bei Abbruch gesperrt
+
+        Verbesserungen
+
+        Persistent Cache für Nominatim
+
+        · Cache-Datei ~/Library/Application Support/PictureChronoSort/nominatim_cache.json
+        · Stufenabhängige Rundung: Stufe 1 ~1 km, Stufe 2 ~100 m, Stufe 3/4 ~10 m
+        · Fotos vom selben Ort lösen nur einen Request aus
+        · Cache überlebt Programm-Neustarts
+        · Alte Cache-Einträge (String-Format) werden automatisch ignoriert
+
+        Robustheit
+
+        · Fehlendes GPS: Dateien werden im Detail-Modus übersprungen (klarer Log-Eintrag statt falscher Benennung)
+        · Abbruch: OK-Button gesperrt, Ansage ertönt
+        · Rate-Limit: 1,1 s zwischen Nominatim-Requests (Nominatim-konform)
+
+        Layout Text/Ort-Dialog
+
+        · ScrollArea um den Hauptinhalt (schützt vor Platzmangel auf kleinen Bildschirmen)
+        · Button-Zeile fest am unteren Rand (immer sichtbar, unabhängig von Scroll-Position)
+        · Kompakte Text/Ort-Gruppe mit fester Höhe (kein Layout-Sprung mehr)
+        · Vorschau-Tabelle nimmt den gesamten verfügbaren Platz ein
+        · Detail-Log als separate Gruppe unter der Vorschau
+        · GPS-Button blau mit weißer Schrift (Styling direkt am Widget, unabhängig vom MainWindow-Stylesheet)
+
+        Vorauswahlen
+
+        · Detail-Modus als Standard (statt Schnell)
+        · Detailstufe 3 als Standard
+
+        Bugfixes
+
+        · Vorschau fror im Detail-Modus auf eine Zeile ein (Qt-Render-Workaround: clearContents() + viewport().update())
+        · Stufenwechsel zeigte fälschlich „noch nicht ermittelt" (Dict statt String wird jetzt durchgereicht)
+        · Stufe 2 enthielt fälschlich county (z. B. Rhein-Lahn-Kreis) — Verwaltungseinheiten aus der Prioritätsliste entfernt
+        · Stufe 3 enthielt Straßen/Flughäfen ohne POI-Prüfung — class/type-Prüfung eingebaut
+        · Falsches Fallback von Stufe 3 auf Stufe 1 statt Stufe 2
+        · QTextCursor::setPosition-Fehler bei unsichtbarem Detail-Log
+        · NameError durch fehlendes f-String-Escaping im Stylesheet
+"""
 class InfoDialog(QDialog):
     """Zeigt Version, Copyright, Lizenz und Drittanbieter-Komponenten."""
 
@@ -4782,96 +5441,153 @@ class DatumKorrekturDialog(QDialog):
 # -----------------------------------------------------------------------------
 
 class GpsSuggestionWorker(QThread):
-    """Fragt GPS-Koordinaten im Hintergrund ab, damit die GUI
-    nicht einfriert (kein Spinning Wheel)."""
+    """Fragt GPS-Koordinaten im Hintergrund ab.
+
+    mode = "folder"  → ein Treffer für den ganzen Ordner
+    mode = "per_file" → jede Datei einzeln mit Rückmeldung
+    level = 1/2/3 (nur für per_file relevant)
+    """
     status = Signal(str)
     result = Signal(str, str)   # (vorschlag, zusammenfassung)
     error = Signal(str)
+    detailed_progress = Signal(int, int, str)
+    detailed_file = Signal(str, object, bool, float)  # path, info-Dict, cached, elapsed
 
-    def __init__(self, source_dir: Path):
+    def __init__(self, source_dir: Path, mode: str = "folder",
+                 level: int = 1):
         super().__init__()
         self.source_dir = source_dir
+        self.mode = mode
+        self.level = level
         self._cancel = False
+        self.was_cancelled = False
 
     def cancel(self):
         self._cancel = True
+
+    def _collect_files(self) -> List[Path]:
+        files = []
+        try:
+            for f in self.source_dir.rglob("*"):
+                if not f.is_file():
+                    continue
+                if f.suffix.lower() not in SUPPORTED_EXTS:
+                    continue
+                if f.suffix.lower() == AAE_EXT:
+                    continue
+                files.append(f)
+        except Exception as e:
+            logger.warning(f"Scan-Fehler: {e}")
+        return files
 
     def run(self):
         try:
             if not URLLIB_AVAILABLE:
                 self.error.emit("urllib nicht verfügbar")
                 return
-
-            self.status.emit("Sammle GPS-Daten…")
-            files = []
-            try:
-                for f in self.source_dir.rglob("*"):
-                    if not f.is_file():
-                        continue
-                    if f.suffix.lower() not in SUPPORTED_EXTS:
-                        continue
-                    if f.suffix.lower() == AAE_EXT:
-                        continue
-                    files.append(f)
-            except Exception as e:
-                self.error.emit(f"Datei-Scan fehlgeschlagen: {e}")
-                return
-
+            self.status.emit("Sammle Dateien…")
+            files = self._collect_files()
             if not files:
                 self.error.emit("Keine Dateien gefunden.")
                 return
-
-            coords_map: Dict[Tuple[float, float], int] = {}
-            for f in files:
-                if self._cancel:
-                    return
-                try:
-                    gps = exiftool_get_gps(f)
-                except Exception:
-                    continue
-                if gps:
-                    key = (round(gps[0], 3), round(gps[1], 3))
-                    coords_map[key] = coords_map.get(key, 0) + 1
-
-            if not coords_map:
-                self.error.emit(
-                    "Keine GPS-Daten in den Dateien gefunden.")
-                return
-
-            sorted_coords = sorted(coords_map.items(), key=lambda x: -x[1])
-            max_queries = min(5, len(sorted_coords))
-            self.status.emit(
-                f"{len(sorted_coords)} eindeutige Position(en) — "
-                f"frage Nominatim ({max_queries}×)…")
-
-            results = []
-            for i, ((lat, lon), count) in enumerate(sorted_coords[:max_queries]):
-                if self._cancel:
-                    return
-                if i > 0:
-                    # In 1-Sekunden-Schritten warten, aber abbrechbar
-                    for _ in range(10):
-                        if self._cancel:
-                            return
-                        time.sleep(0.1)
-                self.status.emit(
-                    f"Frage Position {i + 1}/{max_queries} ab "
-                    f"({count}× vorhanden)…")
-                name = nominatim_reverse(lat, lon)
-                if name:
-                    results.append((name, count))
-
-            if not results:
-                self.error.emit(
-                    "Kein Ortsname ermittelt "
-                    "(Nominatim nicht erreichbar?).")
-                return
-
-            best_name = results[0][0]
-            summary = "; ".join(f"{n} ({c}×)" for n, c in results)
-            self.result.emit(best_name, summary)
+            if self.mode == "per_file":
+                self._run_per_file(files)
+            else:
+                self._run_folder_mode(files)
         except Exception as e:
             self.error.emit(str(e))
+        finally:
+            self.was_cancelled = self._cancel
+
+    def _run_folder_mode(self, files: List[Path]):
+        """Bisheriges Verhalten: max. 5 Nominatim-Abfragen für den Ordner."""
+        self.status.emit("Sammle GPS-Daten…")
+        coords_map: Dict[Tuple[float, float], int] = {}
+        for f in files:
+            if self._cancel:
+                return
+            try:
+                gps = exiftool_get_gps(f)
+            except Exception:
+                continue
+            if gps:
+                key = (round(gps[0], 3), round(gps[1], 3))
+                coords_map[key] = coords_map.get(key, 0) + 1
+
+        if not coords_map:
+            self.error.emit("Keine GPS-Daten in den Dateien gefunden.")
+            return
+
+        sorted_coords = sorted(coords_map.items(), key=lambda x: -x[1])
+        max_queries = min(5, len(sorted_coords))
+        self.status.emit(
+            f"{len(sorted_coords)} eindeutige Position(en) — "
+            f"frage Nominatim ({max_queries}×, Stufe {self.level})…")
+
+        results = []
+        for i, ((lat, lon), count) in enumerate(sorted_coords[:max_queries]):
+            if self._cancel:
+                return
+            if i > 0:
+                for _ in range(int(NOMINATIM_MIN_INTERVAL * 10)):
+                    if self._cancel:
+                        return
+                    time.sleep(0.1)
+            self.status.emit(
+                f"Frage Position {i + 1}/{max_queries} ab "
+                f"({count}× vorhanden)…")
+            info = nominatim_reverse_detailed(lat, lon, level=self.level)
+            name = _pick_level_name(info, self.level)
+            if name:
+                results.append((name, count))
+
+        if not results:
+            self.error.emit(
+                "Kein Ortsname ermittelt (Nominatim nicht erreichbar?).")
+            return
+
+        best_name = results[0][0]
+        summary = "; ".join(f"{n} ({c}×)" for n, c in results)
+        self.result.emit(best_name, summary)
+
+    def _run_per_file(self, files: List[Path]):
+        est = int(len(files) * NOMINATIM_MIN_INTERVAL)
+        self.status.emit(
+            f"Detaillierte Abfrage Stufe {self.level} für "
+            f"{len(files)} Datei(en) — ca. {format_duration(est)}…")
+
+        results = collect_gps_places_per_file(
+            files,
+            level=self.level,
+            on_progress=lambda p, t, s: (
+                self.status.emit(s),
+                self.detailed_progress.emit(p, t, s)),
+            on_file_status=lambda path, info, cached, elapsed: (
+                self.detailed_file.emit(str(path), info, cached, elapsed)),
+            cancel_check=lambda: self._cancel,
+        )
+
+        if self._cancel:
+            return
+
+        # Häufigsten Ortsnamen als Vorschlag ermitteln
+        counts: Dict[str, int] = {}
+        for info in results.values():
+            name = _pick_level_name(info, self.level) if info else ""
+            if name:
+                counts[name] = counts.get(name, 0) + 1
+
+        if not counts:
+            self.error.emit(
+                "Kein Ortsname ermittelt (kein GPS oder Nominatim "
+                "nicht erreichbar?).")
+            return
+
+        best_name = sorted(counts.items(), key=lambda x: -x[1])[0][0]
+        summary = "; ".join(f"{n} ({c}×)"
+                            for n, c in sorted(counts.items(),
+                                               key=lambda x: -x[1]))
+        self.result.emit(best_name, summary)
 
 class FileScanWorker(QThread):
     """Sammelt Dateien aus dem Quellordner und liest ihre
@@ -4936,9 +5652,106 @@ class FileScanWorker(QThread):
         except Exception as e:
             self.result.emit([], str(e))
 
+class DetailedPlaceWorker(QThread):
+    """Fragt den Ortsnamen für jede Datei einzeln ab und meldet
+    detaillierten Fortschritt zurück."""
+    progress = Signal(int, int, str)          # processed, total, status
+    file_done = Signal(str, str, bool, float) # path, place, cached, elapsed
+    finished_ok = Signal(dict)                 # {path_str: place}
+    error = Signal(str)
+    warning = Signal(str)
+
+    def __init__(self, files: List[Path], user_agent: str = "PictureChronoSort/6.0"):
+        super().__init__()
+        self.files = files
+        self.user_agent = user_agent
+        self._cancel = False
+
+    def cancel(self):
+        self._cancel = True
+
+    def run(self):
+        try:
+            if not URLLIB_AVAILABLE:
+                self.error.emit("urllib nicht verfügbar — "
+                                "Ortsabfrage nicht möglich.")
+                return
+
+            # Schätzung + Warnung
+            estimated = int(len(self.files) * NOMINATIM_MIN_INTERVAL)
+            self.warning.emit(
+                f"Detaillierte Ortsabfrage für {len(self.files)} Datei(en). "
+                f"Geschätzte Dauer: ca. {format_duration(estimated)} "
+                f"(Nominatim-Limit: 1 Anfrage/Sekunde).")
+
+            results = collect_gps_places_per_file(
+                self.files,
+                on_progress=lambda p, t, s: self.progress.emit(p, t, s),
+                on_file_status=lambda path, place, cached, elapsed:
+                    self.file_done.emit(
+                        str(path), place or "", cached, elapsed),
+                cancel_check=lambda: self._cancel,
+            )
+
+            if self._cancel:
+                logger.info("Ortsabfrage abgebrochen.")
+                return
+
+            out = {str(p): (v if v else "") for p, v in results.items()}
+            self.finished_ok.emit(out)
+        except Exception as e:
+            logger.exception("Fehler bei detaillierter Ortsabfrage")
+            self.error.emit(str(e))
+
+class SimpleSpinner(QWidget):
+    """Leichter, selbstgezeichneter Spinner ohne externe Abhängigkeiten."""
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, False)
+        self.setStyleSheet("background: rgba(15, 15, 15, 180);")
+        self._angle = 0
+        self._timer = QTimer(self)
+        self._timer.timeout.connect(self._rotate)
+        self._timer.setInterval(50)
+        self.hide()
+
+    def start(self):
+        self._angle = 0
+        self._timer.start()
+        self.show()
+        self.raise_()
+
+    def stop(self):
+        self._timer.stop()
+        self.hide()
+
+    def _rotate(self):
+        self._angle = (self._angle + 12) % 360
+        self.update()
+
+    def paintEvent(self, event):
+        from PySide6.QtGui import QPainter, QPen, QColor
+        from PySide6.QtCore import QRectF
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        w = self.width()
+        h = self.height()
+        size = min(w, h, 60)
+        rect = QRectF((w - size) / 2, (h - size) / 2, size, size)
+        pen = QPen(QColor("#4ea1ff"))
+        pen.setWidth(5)
+        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+        painter.setPen(pen)
+        painter.drawArc(rect, int(self._angle * 16), int(270 * 16))
+
+    def resizeEvent(self, event):
+        # Spinner deckt den Parent vollständig ab
+        if self.parent():
+            self.setGeometry(self.parent().rect())
+        super().resizeEvent(event)
+
 class TextOrtDialog(QDialog):
-    """Dialog zum Setzen eines Textes nach dem Zeitstempel.
-    Zeigt eine Live-Vorschau der betroffenen Dateien aus dem Quellordner."""
+    """Dialog zum Setzen eines Textes nach dem Zeitstempel."""
 
     BG       = "#1a1a1a"
     TEXT     = "#ffffff"
@@ -4946,16 +5759,21 @@ class TextOrtDialog(QDialog):
     BOX_BORD = "#3a3a3a"
     ACCENT   = "#4ea1ff"
     FONT     = "Menlo, Monaco, monospace"
+    GRAY     = "#808080"
+    GREEN    = "#2e9e4f"
+    ORANGE   = "#a06b00"
 
     def __init__(self, parent=None, source_dir: Optional[Path] = None):
         super().__init__(parent)
         self.setWindowTitle("Text/Ort nach Zeitstempel setzen")
-        self.setMinimumSize(900, 720)
+        self.resize(1000, 780)
+        self.setMinimumSize(880, 640)
         self.result_data = None
         self._source_dir = source_dir
         self._gps_worker = None
         self._scan_worker = None
-        self._file_rows = []
+        self._file_rows: List[dict] = []
+        self._place_by_path: Dict[str, Dict[str, str]] = {}
 
         self._set_app_icon()
         self.setStyleSheet(self._build_stylesheet())
@@ -4978,6 +5796,14 @@ class TextOrtDialog(QDialog):
         line.setStyleSheet(f"color: {self.BOX_BORD};")
         outer.addWidget(line, 0)
 
+        content_scroll = QScrollArea()
+        content_scroll.setWidgetResizable(True)
+        content_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        content_scroll.setHorizontalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        content_scroll.viewport().setStyleSheet(
+            f"background-color: {self.BG};")
+
         content = QWidget()
         content.setObjectName("textContent")
         content.setStyleSheet(
@@ -4985,7 +5811,8 @@ class TextOrtDialog(QDialog):
         layout = QVBoxLayout(content)
         layout.setContentsMargins(16, 16, 16, 16)
         layout.setSpacing(10)
-        outer.addWidget(content, 1)
+        content_scroll.setWidget(content)
+        outer.addWidget(content_scroll, 1)
 
         info = QLabel(
             "Hier kannst du allen Dateien im Quellordner einen Text "
@@ -5003,82 +5830,152 @@ class TextOrtDialog(QDialog):
             f"border: 1px solid {self.BOX_BORD}; border-radius: 4px;")
         layout.addWidget(info)
 
-        # ---- Text/Ort -----------------------------------------------
+        # ================================================================
+        # 1) Text/Ort-Gruppe (OHNE Detail-Progress/Status)
+        # ================================================================
         text_group = QGroupBox("Text/Ort")
-        tg = QVBoxLayout()
+        # Geändert von Fixed auf Preferred, damit die Gruppe atmen kann
+        text_group.setSizePolicy(
+            QSizePolicy.Policy.Preferred,
+            QSizePolicy.Policy.Preferred)
+        tg = QVBoxLayout(text_group)
+        tg.setSpacing(6)
 
         self.text_edit = QLineEdit()
         self.text_edit.setPlaceholderText(
             "z. B. Berlin, Lissabon Urlaub 2024")
         tg.addWidget(self.text_edit)
 
+        # ---- GPS-Zeile: Button + Modus + Detailtiefe ----
         gps_row = QHBoxLayout()
+        gps_row.setSpacing(8)
+
         self.gps_btn = QPushButton("Ort aus GPS vorschlagen…")
         self.gps_btn.setObjectName("gpsBtn")
         self.gps_btn.setAutoDefault(False)
         self.gps_btn.clicked.connect(self._suggest_from_gps)
-        self.gps_status = QLabel("")
-        self.gps_status.setStyleSheet(
-            f"color: #a0a0a0; font-size: 9pt;")
-        gps_row.addWidget(self.gps_btn)
-        gps_row.addWidget(self.gps_status, 1)
+        self.gps_btn.setStyleSheet("""
+            QPushButton {
+                background-color: #1e5a9e; color: #ffffff;
+                border: 1px solid #2a6bbf; border-radius: 4px;
+                padding: 5px 12px; font-weight: bold;
+            }
+            QPushButton:hover { background-color: #2a6bbf; border: 1px solid #4ea1ff; }
+            QPushButton:pressed { background-color: #1a4a7e; }
+            QPushButton:focus { border: 2px solid #ffffff; }
+            QPushButton:disabled { background-color: #1a2a3a; color: #888888; border: 1px solid #2a3a4a; }
+        """)
+        gps_row.addWidget(self.gps_btn, 0)
+
+        mode_label = QLabel("Modus:")
+        mode_label.setStyleSheet(f"color: {self.TEXT}; background: transparent;")
+        gps_row.addWidget(mode_label, 0)
+
+        self.gps_mode_combo = QComboBox()
+        self.gps_mode_combo.addItems([
+            "Schnell (1 Treffer für Ordner)",
+            "Detailliert (jede Datei einzeln)",
+        ])
+        self.gps_mode_combo.setCurrentIndex(1)
+        self.gps_mode_combo.currentIndexChanged.connect(self._on_gps_mode_changed)
+        self.gps_mode_combo.setMinimumWidth(220)
+        self.gps_mode_combo.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        gps_row.addWidget(self.gps_mode_combo, 1)
+
+        self.level_container = QWidget()
+        self.level_container.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        level_inner = QHBoxLayout(self.level_container)
+        level_inner.setContentsMargins(0, 0, 0, 0)
+        level_inner.setSpacing(8)
+
+        level_label = QLabel("Tiefe:")
+        level_label.setStyleSheet(f"color: {self.TEXT}; background: transparent;")
+        level_inner.addWidget(level_label, 0)
+
+        self.gps_level_combo = QComboBox()
+        self.gps_level_combo.addItems([
+            "1 — Stadt + Land",
+            "2 — + Ortsteil / Region",
+            "3 — + Sehenswürdigkeit ODER Straße",
+            "4 — + Sehenswürdigkeit UND Straße",
+        ])
+        self.gps_level_combo.setCurrentIndex(2)
+        self.gps_level_combo.setMinimumWidth(280)
+        self.gps_level_combo.setToolTip("Detailtiefe der Ortsabfrage...")
+        self.gps_level_combo.currentIndexChanged.connect(self._on_level_changed)
+        level_inner.addWidget(self.gps_level_combo, 1)
+        gps_row.addWidget(self.level_container, 1)
+
         tg.addLayout(gps_row)
 
+        # Status-Zeile (bleibt in der Gruppe)
+        self.gps_status = QLabel("")
+        self.gps_status.setStyleSheet("color: #a0a0a0; font-size: 14pt; padding: 2px;")
+        self.gps_status.setWordWrap(True)
+        self.gps_status.setMinimumHeight(18)
+        tg.addWidget(self.gps_status)
+
+        # Fortschrittsbalken für Schnell-Modus (unbestimmt, nur dort sichtbar)
         self.gps_progress = QProgressBar()
         self.gps_progress.setRange(0, 0)
-        self.gps_progress.setMaximumHeight(8)
+        self.gps_progress.setMaximumHeight(8     )
         self.gps_progress.setTextVisible(False)
         self.gps_progress.setVisible(False)
         tg.addWidget(self.gps_progress)
 
-        text_group.setLayout(tg)
         layout.addWidget(text_group)
 
-        # ---- Optionen ----------------------------------------------
-        opt_group = QGroupBox("Optionen")
-        opt_layout = QVBoxLayout()
+        # ================================================================
+        # NEU: Detail-Progress & Detail-Status DIREKT im Haupt-Layout
+        # ================================================================
+        self.gps_detail_status = QLabel("")
+        self.gps_detail_status.setWordWrap(True)
+        self.gps_detail_status.setMinimumHeight(16) # Etwas kompakter
+        self.gps_detail_status.setStyleSheet("color: #ffd27a; font-size: 9pt; padding: 2px;")
+        self.gps_detail_status.setVisible(False)
+        layout.addWidget(self.gps_detail_status)
 
-        self.cb_keep_old = QCheckBox(
-            "Vorhandenen Text übernehmen "
-            "(aus Metadaten oder Dateiname)")
+        self.gps_detail_progress = QProgressBar()
+        self.gps_detail_progress.setObjectName("gpsDetailProgress")
+        self.gps_detail_progress.setRange(0, 100)
+        self.gps_detail_progress.setValue(0)
+        self.gps_detail_progress.setMinimumHeight(18)
+        self.gps_detail_progress.setMaximumHeight(18)
+        self.gps_detail_progress.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.gps_detail_progress.setVisible(False)
+        layout.addWidget(self.gps_detail_progress)
+
+        # ================================================================
+        # 2) Optionen
+        # ================================================================
+        opt_group = QGroupBox("Optionen")
+        opt_group.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
+        opt_layout = QVBoxLayout(opt_group)
+
+        self.cb_keep_old = QCheckBox("Vorhandenen Text übernehmen (aus Metadaten oder Dateiname)")
         self.cb_keep_old.setChecked(True)
-        self.cb_keep_old.setToolTip(
-            "Wenn angehakt: Der bisherige Text (z. B. 'Ostern' oder "
-            "'Castries') bleibt im neuen Dateinamen erhalten.\n"
-            "Wenn nicht angehakt: Der bisherige Text wird entfernt.")
         opt_layout.addWidget(self.cb_keep_old)
 
-        self.cb_keep_filename_text = QCheckBox(
-            "Text aus Dateiname hat Vorrang vor Metadaten")
+        self.cb_keep_filename_text = QCheckBox("Text aus Dateiname hat Vorrang vor Metadaten")
         self.cb_keep_filename_text.setChecked(True)
-        self.cb_keep_filename_text.setToolTip(
-            "Wenn angehakt: Der Text, den du im Finder in den Dateinamen "
-            "eingegeben hast, wird verwendet.\n"
-            "Wenn nicht angehakt: Der zuletzt vom Programm gesetzte "
-            "Text (ImageDescription) wird verwendet.")
         opt_layout.addWidget(self.cb_keep_filename_text)
 
-        self.cb_keep_original = QCheckBox(
-            "Sinnvollen Originalnamen anzeigen "
-            "(z. B. Geburtstag — nicht IMG_1234)")
+        self.cb_keep_original = QCheckBox("Sinnvollen Originalnamen anzeigen (z. B. Geburtstag — nicht IMG_1234)")
         self.cb_keep_original.setChecked(False)
-        self.cb_keep_original.setToolTip(
-            "Wenn angehakt: Der ursprüngliche Dateiname (ohne Zeitstempel) "
-            "wird an den neuen Namen angehängt, sofern er sinnvoll ist.\n"
-            "Kamera-Automatiknamen wie IMG_1234 werden nicht angezeigt.")
         opt_layout.addWidget(self.cb_keep_original)
 
-        opt_group.setLayout(opt_layout)
         layout.addWidget(opt_group)
 
-        # ---- Vorschau ----------------------------------------------
+        # ================================================================
+        # 3) Vorschau
+        # ================================================================
         preview_group = QGroupBox("Vorschau — was würde passieren")
-        pv_layout = QVBoxLayout()
+        preview_group.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+        pv_layout = QVBoxLayout(preview_group)
+        pv_layout.setSpacing(6)
 
         self.scan_status = QLabel("Scanne Quellordner…")
-        self.scan_status.setStyleSheet(
-            f"font-family: {self.FONT}; font-size: 9pt; "
-            f"color: #a0a0a0; padding: 4px;")
+        self.scan_status.setStyleSheet(f"font-family: {self.FONT}; font-size: 9pt; color: #a0a0a0; padding: 4px;")
         pv_layout.addWidget(self.scan_status, 0)
 
         self.scan_progress = QProgressBar()
@@ -5090,12 +5987,13 @@ class TextOrtDialog(QDialog):
 
         self.preview_table = QTableWidget()
         self.preview_table.setColumnCount(2)
-        self.preview_table.setHorizontalHeaderLabels(
-            ["Aktueller Name", "Neuer Name"])
+        self.preview_table.setHorizontalHeaderLabels(["Aktueller Name", "Neuer Name"])
         self.preview_table.verticalHeader().setVisible(False)
         self.preview_table.setAlternatingRowColors(True)
-        self.preview_table.setSelectionBehavior(QTableWidget.SelectRows)
-        self.preview_table.setEditTriggers(QTableWidget.NoEditTriggers)
+        self.preview_table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
+        self.preview_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        self.preview_table.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+        self.preview_table.setMinimumHeight(200)
         self.preview_table.setStyleSheet(
             "QTableWidget {"
             f"  background-color: {self.BOX_BG};"
@@ -5107,9 +6005,7 @@ class TextOrtDialog(QDialog):
             "  font-family: Menlo, Monaco, monospace;"
             "  font-size: 9pt;"
             "}"
-            "QTableWidget::item:selected {"
-            "  background-color: #4ea1ff; color: #ffffff;"
-            "}"
+            "QTableWidget::item:selected { background-color: #4ea1ff; color: #ffffff; }"
             "QHeaderView::section {"
             "  background-color: #1e1e1e;"
             f"  color: {self.ACCENT};"
@@ -5120,28 +6016,40 @@ class TextOrtDialog(QDialog):
             "  font-size: 9pt;"
             "}"
         )
-        self.preview_table.horizontalHeader().setSectionResizeMode(
-            0, QHeaderView.Stretch)
-        self.preview_table.horizontalHeader().setSectionResizeMode(
-            1, QHeaderView.Stretch)
-        self.preview_table.setMinimumHeight(240)
+        self.preview_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        self.preview_table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
         pv_layout.addWidget(self.preview_table, 1)
 
         self.summary_label = QLabel("")
         self.summary_label.setStyleSheet(
-            f"font-family: {self.FONT}; font-size: 10pt; "
-            f"color: {self.TEXT}; padding: 8px; "
-            f"background-color: #141414; "
-            f"border: 1px solid {self.BOX_BORD}; "
-            f"border-radius: 4px;")
+            f"font-family: {self.FONT}; font-size: 10pt; color: {self.TEXT}; padding: 8px; "
+            f"background-color: #141414; border: 1px solid {self.BOX_BORD}; border-radius: 4px;")
         self.summary_label.setWordWrap(True)
         self.summary_label.setMinimumHeight(36)
         pv_layout.addWidget(self.summary_label, 0)
 
-        preview_group.setLayout(pv_layout)
         layout.addWidget(preview_group, 1)
 
-        # ---- Buttons -----------------------------------------------
+        # ================================================================
+        # 4) Detail-Log
+        # ================================================================
+        self.detail_log_group = QGroupBox("Ortsabfrage-Verlauf")
+        self.detail_log_group.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.detail_log_group.setVisible(False)
+        dl_layout = QVBoxLayout(self.detail_log_group)
+        dl_layout.setSpacing(4)
+
+        self.gps_detail_log = QTextEdit()
+        self.gps_detail_log.setObjectName("gpsDetailLog")
+        self.gps_detail_log.setReadOnly(True)
+        self.gps_detail_log.setFixedHeight(110)
+        dl_layout.addWidget(self.gps_detail_log)
+
+        layout.addWidget(self.detail_log_group, 0)
+
+        # ================================================================
+        # 5) Buttons FEST außerhalb der ScrollArea
+        # ================================================================
         btn_row = QHBoxLayout()
         btn_row.addStretch(1)
 
@@ -5163,20 +6071,25 @@ class TextOrtDialog(QDialog):
         self.ok_btn.setDefault(True)
         self.ok_btn.clicked.connect(self._on_accept)
         btn_row.addWidget(self.ok_btn)
-        layout.addLayout(btn_row)
+
+        btn_container = QWidget()
+        btn_container.setObjectName("btnContainer")
+        btn_container.setStyleSheet(
+            f"#btnContainer {{ background-color: {self.BG}; border-top: 1px solid {self.BOX_BORD}; }}")
+        btn_inner = QHBoxLayout(btn_container)
+        btn_inner.setContentsMargins(16, 10, 16, 10)
+        btn_inner.addLayout(btn_row)
+        outer.addWidget(btn_container, 0)
 
         QWidget.setTabOrder(self.cancel_btn, self.ok_btn)
         QWidget.setTabOrder(self.ok_btn, self.cancel_btn)
 
-        # Einheitliche Navigation
         self._buttons = {"cancel": self.cancel_btn, "ok": self.ok_btn}
         self._tab_order = [self.cancel_btn, self.ok_btn]
-        self._on_button = lambda key: (
-            self.reject() if key == "cancel" else self._on_accept())
+        self._on_button = lambda key: (self.reject() if key == "cancel" else self._on_accept())
         for btn in self._tab_order:
             btn.installEventFilter(self)
 
-        # Live-Update-Trigger
         self.text_edit.textChanged.connect(self._update_preview)
         self.cb_keep_old.toggled.connect(self._update_preview)
         self.cb_keep_original.toggled.connect(self._update_preview)
@@ -5185,7 +6098,24 @@ class TextOrtDialog(QDialog):
         QTimer.singleShot(100, self._start_scan)
         QTimer.singleShot(150, lambda: self.ok_btn.setFocus())
 
+        self._spinner = SimpleSpinner(self)
+        self._spinner.setGeometry(self.rect())
+
     # ------------------------------------------------------------------
+    def _get_level(self) -> int:
+        return self.gps_level_combo.currentIndex() + 1
+
+    def _on_level_changed(self, _index: int):
+        """Stufe gewechselt → Vorschau neu berechnen mit dem vorhandenen Dict.
+        Kein Cache-Löschen, keine neuen Requests."""
+        # Nur im Detail-Modus und wenn schon Orte ermittelt wurden,
+        # die Vorschau neu berechnen.
+        if self.gps_mode_combo.currentIndex() == 1 and self._place_by_path:
+            self._update_preview()
+        _say_async(f"Detailtiefe Stufe {self._get_level()} gewählt.")
+
+    # ------------------------------------------------------------------
+
     def _set_app_icon(self):
         icon_path = SCRIPT_DIR / APP_ICON_FILE
         if icon_path.exists():
@@ -5198,6 +6128,7 @@ class TextOrtDialog(QDialog):
             QDialog {{ background-color: {self.BG}; }}
             QLabel {{ color: {self.TEXT}; background: transparent; }}
             QCheckBox {{ color: {self.TEXT}; background: transparent; }}
+
             QLineEdit {{
                 background-color: #1e1e1e;
                 color: {self.TEXT};
@@ -5206,6 +6137,27 @@ class TextOrtDialog(QDialog):
                 padding: 5px 8px;
             }}
             QLineEdit:focus {{ border: 1px solid {self.ACCENT}; }}
+
+            QComboBox {{
+                background-color: #1e1e1e;
+                color: {self.TEXT};
+                border: 1px solid #555555;
+                border-radius: 4px;
+                padding: 4px 8px;
+            }}
+            QComboBox:focus {{ border: 1px solid {self.ACCENT}; }}
+            QComboBox::drop-down {{
+                border: none;
+                width: 22px;
+            }}
+            QComboBox QAbstractItemView {{
+                background-color: #1e1e1e;
+                color: {self.TEXT};
+                selection-background-color: {self.ACCENT};
+                selection-color: #ffffff;
+                border: 1px solid #555555;
+            }}
+
             QGroupBox {{
                 color: {self.ACCENT};
                 border: 1px solid {self.BOX_BORD};
@@ -5220,24 +6172,39 @@ class TextOrtDialog(QDialog):
                 padding: 0 4px;
                 background-color: {self.BG};
             }}
+
+            /* ---------- GPS-Button (blau, weiße Schrift) ---------- */
             QPushButton#gpsBtn {{
-                background-color: #1e3a5f;
+                background-color: #1e5a9e;
                 color: #ffffff;
-                border: none;
+                border: 1px solid #2a6bbf;
                 border-radius: 4px;
                 padding: 5px 12px;
+                font-weight: bold;
             }}
             QPushButton#gpsBtn:hover {{
-                background-color: #2a4a6f;
+                background-color: #2a6bbf;
+                border: 1px solid #4ea1ff;
+            }}
+            QPushButton#gpsBtn:pressed {{
+                background-color: #1a4a7e;
             }}
             QPushButton#gpsBtn:focus {{
                 border: 2px solid #ffffff;
             }}
+            QPushButton#gpsBtn:disabled {{
+                background-color: #1a2a3a;
+                color: #888888;
+                border: 1px solid #2a3a4a;
+            }}
+
+            /* ---------- OK-Button (grün) ---------- */
             QPushButton#textOkBtn {{
                 background-color: {MessageDialog.BTN_OK};
                 color: #ffffff;
                 border: none;
-                border-radius: 4px; padding: 6px 18px;
+                border-radius: 4px;
+                padding: 6px 18px;
                 font-weight: bold;
             }}
             QPushButton#textOkBtn:hover {{ background-color: #3db35f; }}
@@ -5245,11 +6212,14 @@ class TextOrtDialog(QDialog):
                 border: 2px solid #ffffff;
                 background-color: #3db35f;
             }}
+
+            /* ---------- Abbrechen-Button (rot) ---------- */
             QPushButton#textCancelBtn {{
                 background-color: {MessageDialog.BTN_CANCEL};
                 color: #ffffff;
                 border: none;
-                border-radius: 4px; padding: 6px 18px;
+                border-radius: 4px;
+                padding: 6px 18px;
                 font-weight: bold;
             }}
             QPushButton#textCancelBtn:hover {{ background-color: #e74c3c; }}
@@ -5257,15 +6227,51 @@ class TextOrtDialog(QDialog):
                 border: 2px solid #ffffff;
                 background-color: #e74c3c;
             }}
+
+            /* ---------- Detail-Log ---------- */
+            QTextEdit#gpsDetailLog {{
+                color: #d0d0d0;
+                background-color: #0f0f0f;
+                border: 1px solid #3a3a3a;
+                border-radius: 4px;
+                padding: 6px;
+                font-family: Menlo, Monaco, monospace;
+                font-size: 9pt;
+            }}
+
+            /* ---------- Detail-Progress ---------- */
+            QProgressBar#gpsDetailProgress {{
+                background-color: #1e1e1e;
+                border: 1px solid #555555;
+                border-radius: 4px;
+                text-align: center;
+                color: #ffffff;
+                min-height: 18px;
+                max-height: 18px;
+            }}
+            QProgressBar#gpsDetailProgress::chunk {{
+                background-color: #4ea1ff;
+                border-radius: 3px;
+            }}
+
+            /* ---------- Level-Container (Tiefe-ComboBox) ---------- */
+            QWidget#levelContainer {{
+                background: transparent;
+            }}
+
+            /* ---------- Button-Container (fest am unteren Rand) ---------- */
+            QWidget#btnContainer {{
+                background-color: {self.BG};
+                border-top: 1px solid {self.BOX_BORD};
+            }}
         """
 
-    # ------------------------------------------------------------------
     def eventFilter(self, obj, event):
-        """Fängt Pfeiltasten auf Buttons ab, bevor der Button sie verarbeitet."""
-        if event.type() == QEvent.KeyPress:
+        if event.type() == QEvent.Type.KeyPress:
             if obj in self._tab_order:
                 key = event.key()
-                if key in (Qt.Key.Key_Left, Qt.Key.Key_Up, Qt.Key.Key_Right, Qt.Key.Key_Down):
+                if key in (Qt.Key.Key_Left, Qt.Key.Key_Up,
+                           Qt.Key.Key_Right, Qt.Key.Key_Down):
                     idx = self._tab_order.index(obj)
                     if key in (Qt.Key.Key_Right, Qt.Key.Key_Down):
                         new_idx = (idx + 1) % len(self._tab_order)
@@ -5276,24 +6282,22 @@ class TextOrtDialog(QDialog):
         return super().eventFilter(obj, event)
 
     def keyPressEvent(self, event):
-        """Enter/Return löst den fokussierten Button aus."""
         if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
             focused = QApplication.focusWidget()
-            if isinstance(focused, QPushButton) and focused in self._tab_order:
+            if (isinstance(focused, QPushButton)
+                    and focused in self._tab_order):
                 key = "cancel" if focused is self.cancel_btn else "ok"
                 self._on_button(key)
                 return
         super().keyPressEvent(event)
 
-    # ------------------------------------------------------------------
     def _start_scan(self):
         if not self._source_dir or not self._source_dir.is_dir():
             self.scan_status.setText("⚠️ Kein gültiger Quellordner.")
             return
         self.scan_progress.setVisible(True)
         self.scan_status.setText("Sammle Dateien…")
-        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor.BusyCursor)
-        QApplication.processEvents()
+        self._spinner.start()   # statt setOverrideCursor
         self._scan_worker = FileScanWorker(self._source_dir)
         self._scan_worker.progress.connect(self._on_scan_progress)
         self._scan_worker.result.connect(self._on_scan_result)
@@ -5304,10 +6308,7 @@ class TextOrtDialog(QDialog):
 
     def _on_scan_result(self, rows: list, error: str):
         self.scan_progress.setVisible(False)
-        try:
-            QApplication.restoreOverrideCursor()
-        except Exception:
-            pass
+        self._spinner.stop()   # statt restoreOverrideCursor
         if error:
             self.scan_status.setText(f"⚠️ Fehler: {error}")
             return
@@ -5316,6 +6317,15 @@ class TextOrtDialog(QDialog):
         self._update_preview()
 
     # ------------------------------------------------------------------
+    def _resolve_place_for(self, path: str) -> str:
+        """Liefert den Ortsnamen für die aktuell gewählte Stufe
+        oder '' wenn noch keiner ermittelt wurde."""
+        info = self._place_by_path.get(path)
+        if not info:
+            return ""
+        print(f"[DEBUG] resolve {path}: type={type(info)}, value={info}")
+        return _pick_level_name(info, self._get_level())
+
     def _build_new_name(self, row: dict, text: str) -> Optional[str]:
         name = row["name"]
         dt = parse_any_standard_stamp(name)
@@ -5324,25 +6334,29 @@ class TextOrtDialog(QDialog):
 
         stamp = dt.strftime("%Y-%m-%d_%H%M%S")
 
-        # 1. Vorhandenen Text ermitteln (nur wenn Checkbox an)
+        detailed = (self.gps_mode_combo.currentIndex() == 1)
+        if detailed:
+            effective_text = self._resolve_place_for(row["path"])
+        else:
+            effective_text = text
+
         old_text = ""
         if self.cb_keep_old.isChecked():
             fn_text = row.get("filename_text", "") or ""
             meta_text = row.get("old_text", "") or ""
             if self.cb_keep_filename_text.isChecked() and fn_text:
-                old_text = fn_text          # Dateiname hat Vorrang
+                old_text = fn_text
             elif meta_text:
-                old_text = meta_text        # Fallback auf ImageDescription
+                old_text = meta_text
             elif fn_text:
-                old_text = fn_text          # Fallback, falls Meta leer
+                old_text = fn_text
 
         original_name = row.get("original_name", "") or ""
 
-        # 2. Neuen Namen zusammenbauen
         parts = [stamp]
-        if text:
-            parts.append(text)
-        if old_text and old_text != text:
+        if effective_text:
+            parts.append(effective_text)
+        if old_text and old_text != effective_text:
             parts.append(old_text)
         if (self.cb_keep_original.isChecked()
                 and is_meaningful_original_name(original_name)
@@ -5358,65 +6372,111 @@ class TextOrtDialog(QDialog):
 
         return f"{new_stem}{Path(name).suffix}"
 
-
     def _update_preview(self):
         if not self._file_rows:
+            self.preview_table.clearContents()
             self.preview_table.setRowCount(0)
+            self.summary_label.setText("")
             return
 
         raw = self.text_edit.text()
         text = sanitize_text_for_filename(raw)
+        detailed = (self.gps_mode_combo.currentIndex() == 1)
+        level = self._get_level()
 
-        # Alle Vorschauen berechnen
-        previews = []
-        for row in self._file_rows:
-            new_name = self._build_new_name(row, text)
-            previews.append((row, new_name))
-
-        total = len(previews)
+        total = len(self._file_rows)
         changed = 0
-        skipped = 0
+        skipped_no_ts = 0
+        skipped_no_place = 0
         unchanged = 0
-        for row, new_name in previews:
-            if new_name is None:
-                skipped += 1
-            elif new_name == row["name"]:
-                unchanged += 1
-            else:
-                changed += 1
 
-        # Tabelle füllen (max. 30 Zeilen)
-        max_rows = 30
-        display = previews[:max_rows]
-        self.preview_table.setRowCount(len(display))
-        for i, (row, new_name) in enumerate(display):
-            item_old = QTableWidgetItem(row["name"])
-            if new_name is None:
+        self.preview_table.clearContents()
+        self.preview_table.setRowCount(total)
+
+        for i, row in enumerate(self._file_rows):
+            name = row["name"]
+            dt = parse_any_standard_stamp(name)
+
+            item_old = QTableWidgetItem(name)
+            self.preview_table.setItem(i, 0, item_old)
+
+            if dt is None:
                 item_new = QTableWidgetItem(
                     "— übersprungen (kein Standard-Zeitstempel)")
-                item_new.setForeground(Qt.gray)
-            elif new_name == row["name"]:
+                item_new.setForeground(QColor(self.GRAY))
+                self.preview_table.setItem(i, 1, item_new)
+                skipped_no_ts += 1
+                continue
+
+            if detailed:
+                place = self._resolve_place_for(row["path"])
+                if not place:
+                    item_new = QTableWidgetItem(
+                        "— Ort noch nicht ermittelt / wird übersprungen")
+                    item_new.setForeground(QColor(self.ORANGE))
+                    self.preview_table.setItem(i, 1, item_new)
+                    skipped_no_place += 1
+                    continue
+
+            new_name = self._build_new_name(row, text)
+            if new_name is None:
+                item_new = QTableWidgetItem("— übersprungen")
+                item_new.setForeground(QColor(self.GRAY))
+                self.preview_table.setItem(i, 1, item_new)
+                skipped_no_place += 1
+                continue
+
+            if new_name == name:
                 item_new = QTableWidgetItem("— unverändert")
-                item_new.setForeground(Qt.gray)
+                item_new.setForeground(QColor(self.GRAY))
+                unchanged += 1
             else:
                 item_new = QTableWidgetItem(new_name)
-                item_new.setForeground(QColor("#2e9e4f"))
-            self.preview_table.setItem(i, 0, item_old)
+                item_new.setForeground(QColor(self.GREEN))
+                changed += 1
             self.preview_table.setItem(i, 1, item_new)
 
-        # Zusammenfassung
-        parts = [
-            f"<b>{changed}</b> Datei(en) werden umbenannt",
-            f"<b>{unchanged}</b> unverändert",
-            f"<b>{skipped}</b> übersprungen (kein Standard-Zeitstempel)",
-            f"von insgesamt <b>{total}</b>",
-        ]
-        if total > max_rows:
-            parts.append(
-                f"(nur die ersten {max_rows} in der Tabelle angezeigt)")
+        parts = [f"<b>{changed}</b> werden umbenannt"]
+        if unchanged:
+            parts.append(f"<b>{unchanged}</b> unverändert")
+        if skipped_no_ts:
+            parts.append(f"<b>{skipped_no_ts}</b> ohne Zeitstempel")
+        if skipped_no_place:
+            parts.append(f"<b>{skipped_no_place}</b> ohne Ort")
+        parts.append(f"von <b>{total}</b>")
+        if detailed:
+            parts.append(f"(Stufe <b>{level}</b>)")
         self.summary_label.setText(" | ".join(parts))
 
+        self.preview_table.viewport().update()
+
     # ------------------------------------------------------------------
+    def _on_gps_mode_changed(self, index: int):
+        detailed = (index == 1)
+        self.gps_detail_status.setVisible(detailed)
+        self.gps_detail_progress.setVisible(detailed)
+        self.detail_log_group.setVisible(detailed)
+        # NEU: Tiefe-Container nur im Detail-Modus sichtbar
+        self.level_container.setVisible(detailed)
+
+        if detailed:
+            n_files = len(self._file_rows) if self._file_rows else 0
+            est_secs = (int(n_files * NOMINATIM_MIN_INTERVAL)
+                        if n_files else 0)
+            est_txt = format_duration(est_secs) if est_secs else "unbekannt"
+            lvl = self._get_level()
+            msg = (f"Detaillierter Modus Stufe {lvl}: {n_files} Datei(en), "
+                   f"geschätzte Dauer ca. {est_txt}.")
+            self.gps_detail_status.setText("⚠️ " + msg)
+            self.gps_detail_progress.setValue(0)
+            self.gps_detail_log.clear()
+            _say_async(msg)
+        else:
+            self._place_by_path.clear()
+            _say_async("Schneller Modus: ein Ort für alle Dateien.")
+
+        self._update_preview()
+
     def _suggest_from_gps(self):
         if not self._source_dir or not self._source_dir.is_dir():
             MessageDialog.show_warn(self, "Kein Quellordner",
@@ -5429,49 +6489,175 @@ class TextOrtDialog(QDialog):
         if self._gps_worker is not None and self._gps_worker.isRunning():
             return
 
+        detailed = (self.gps_mode_combo.currentIndex() == 1)
+        level = self._get_level()
+
+        if detailed:
+            n_files = len(self._file_rows) if self._file_rows else 0
+            est = (format_duration(int(n_files * NOMINATIM_MIN_INTERVAL))
+                   if n_files else "?")
+            level_desc = {1: "Stadt + Land",
+                          2: "Ortsteil/Region",
+                          3: "POI oder Straße",
+                          4: "POI und Straße"}[level]
+            ok = MessageDialog.ask_yesno(
+                self,
+                "Detaillierte Ortsabfrage starten?",
+                f"Es werden <b>{n_files}</b> Datei(en) einzeln bei "
+                f"Nominatim abgefragt.<br>"
+                f"Detailtiefe: <b>Stufe {level} — {level_desc}</b><br><br>"
+                f"Geschätzte Dauer: <b>ca. {est}</b> "
+                f"(Rate-Limit: 1 Anfrage/Sekunde).<br><br>"
+                f"Möchtest du fortfahren?"
+            )
+            if not ok:
+                return
+            self.ok_btn.setEnabled(False)
+
         self.gps_btn.setEnabled(False)
         self.gps_btn.setText("Suche läuft…")
-        self.gps_status.setText("Sammle GPS-Daten…")
-        self.gps_progress.setVisible(True)
-        QApplication.setOverrideCursor(Qt.CursorShape.BusyCursor)
-        QApplication.processEvents()
+        self.gps_status.setText(
+            f"Sammle GPS-Daten (Stufe {level})…")
+        self.gps_progress.setVisible(not detailed)
+        if detailed:
+            self.gps_detail_progress.setValue(0)
+            self.gps_detail_log.clear()
+        if not detailed:
+            QApplication.setOverrideCursor(Qt.CursorShape.BusyCursor)
+            QApplication.processEvents()
 
-        self._gps_worker = GpsSuggestionWorker(self._source_dir)
+        self._gps_worker = GpsSuggestionWorker(
+            self._source_dir,
+            mode="per_file" if detailed else "folder",
+            level=level)
         self._gps_worker.status.connect(self.gps_status.setText)
         self._gps_worker.result.connect(self._on_gps_result)
         self._gps_worker.error.connect(self._on_gps_error)
         self._gps_worker.finished.connect(self._on_gps_finished)
+
+        if detailed:
+            self._gps_worker.detailed_progress.connect(
+                self._on_gps_detailed_progress)
+            self._gps_worker.detailed_file.connect(
+                self._on_gps_detailed_file)
+
         self._gps_worker.start()
 
+    def _on_gps_detailed_progress(self, processed: int, total: int,
+                                  status: str):
+        if total > 0:
+            pct = int(processed / total * 100)
+            self.gps_detail_progress.setValue(pct)
+            self.gps_detail_progress.setVisible(True)
+            # Zeigt den Fortschritt auch im Statustext an
+            self.gps_detail_status.setText(f"Ortsabfrage: {pct}% ({status})")
+        else:
+            self.gps_detail_status.setText(status)
+        self.gps_status.setText(status)
+
+    def _on_gps_detailed_file(self, path: str, info: dict,
+                            cached: bool, elapsed: float):
+        if info:
+            self._place_by_path[path] = info
+        # Anzeige für den Log: Name der aktuell gewählten Stufe
+        display = _pick_level_name(info, self._get_level()) if info else ""
+        try:
+            name = Path(path).name
+        except Exception:
+            name = path
+        tag = " (Cache)" if cached else ""
+        line = (f"• {name}: {display or '— (kein GPS/Ort)'}"
+                f"{tag} [{elapsed:.2f}s]")
+        if self.gps_detail_log.isVisible():
+            self.gps_detail_log.append(line)
+        self._update_preview()
+
     def _on_gps_finished(self):
+        cancelled = (self._gps_worker is not None
+                     and getattr(self._gps_worker, "was_cancelled", False))
         self.gps_btn.setEnabled(True)
         self.gps_btn.setText("Ort aus GPS vorschlagen…")
         self.gps_progress.setVisible(False)
+        if self.gps_mode_combo.currentIndex() == 1:
+            self.gps_detail_progress.setValue(0 if cancelled else 100)
         try:
             QApplication.restoreOverrideCursor()
         except Exception:
             pass
 
+        if cancelled:
+            self.ok_btn.setEnabled(False)
+            self.gps_status.setText(
+                "⚠️ Abfrage abgebrochen — bitte erneut starten "
+                "oder Modus auf 'Schnell' stellen.")
+            _say_async("Abfrage abgebrochen. OK ist gesperrt.")
+        else:
+            self.ok_btn.setEnabled(True)
+            _say_async("Ortsabfrage abgeschlossen.")
+
     def _on_gps_result(self, best_name: str, summary: str):
         self.text_edit.setText(best_name)
         self.gps_status.setText(f"Vorschlag: {summary}")
+        self.ok_btn.setEnabled(True)
+        _say_async(f"Vorschlag: {best_name}")
 
     def _on_gps_error(self, message: str):
         self.gps_status.setText(f"⚠️ {message}")
+        self.ok_btn.setEnabled(True)
+        _say_async(f"Fehler: {message}")
 
     # ------------------------------------------------------------------
     def _on_accept(self):
         raw = self.text_edit.text()
         text = sanitize_text_for_filename(raw)
-        if not text:
-            MessageDialog.show_warn(self, "Kein Text",
-                "Bitte einen Text eingeben.")
-            return
+        detailed = (self.gps_mode_combo.currentIndex() == 1)
+        level = self._get_level()
+
+        if detailed:
+            if not self._place_by_path:
+                MessageDialog.show_warn(
+                    self, "Keine Detail-Orte",
+                    "Der Detail-Modus ist ausgewählt, aber es wurden "
+                    "noch keine Orte pro Datei ermittelt.\n\n"
+                    "Bitte starte zuerst die detaillierte "
+                    "GPS-Abfrage oder wechsle auf 'Schnell'.")
+                return
+            missing = sum(1 for r in self._file_rows
+                          if not self._resolve_place_for(r["path"]))
+            if missing > 0:
+                ok = MessageDialog.ask_yesno(
+                    self, "Unvollständige Ortsabfrage",
+                    f"Für <b>{missing}</b> Datei(en) wurde kein Ort "
+                    f"ermittelt.<br>"
+                    f"Diese Dateien werden <b>übersprungen</b>.<br><br>"
+                    f"Möchtest du fortfahren?")
+                if not ok:
+                    return
+
+            # Wir übergeben pro Datei den für die Stufe passenden Namen
+            per_file_final = {
+                p: self._resolve_place_for(p)
+                for p in self._place_by_path
+            }
+            # Einträge ohne Ortsnamen explizit als "" belassen
+            for p in list(per_file_final):
+                if not per_file_final[p]:
+                    per_file_final[p] = ""
+        else:
+            if not text:
+                MessageDialog.show_warn(
+                    self, "Kein Text",
+                    "Bitte einen Text eingeben.")
+                return
+            per_file_final = None
+
         self.result_data = {
             "text": text,
             "keep_old_text": self.cb_keep_old.isChecked(),
             "keep_meaningful_original": self.cb_keep_original.isChecked(),
             "keep_filename_text": self.cb_keep_filename_text.isChecked(),
+            "per_file_places": per_file_final,
+            "level": level if detailed else None,
         }
         self.accept()
 
@@ -5482,6 +6668,8 @@ class TextOrtDialog(QDialog):
         if self._scan_worker is not None and self._scan_worker.isRunning():
             self._scan_worker.cancel()
             self._scan_worker.wait(2000)
+        if hasattr(self, "_spinner"):
+            self._spinner.stop()
         try:
             while QApplication.overrideCursor() is not None:
                 QApplication.restoreOverrideCursor()
@@ -6309,10 +7497,24 @@ class AnleitungDialog(QDialog):
 # -----------------------------------------------------------------------------
 
 class MainWindow(QMainWindow):
+    # Dateiendungen, die als "Quelle" (zu sortierende Medien) gelten
+    SOURCE_EXTENSIONS = {
+        ".jpg", ".jpeg", ".png", ".heic", ".heif", ".gif", ".bmp",
+        ".tif", ".tiff", ".webp", ".raw", ".cr2", ".cr3", ".nef",
+        ".arw", ".dng", ".orf", ".rw2", ".raf",
+        ".mov", ".mp4", ".m4v", ".avi", ".mkv", ".3gp",
+        ".aae",
+    }
+
+    # Ordner, die typischerweise ein Ziel-/Archivordner sind
+    DEST_HINTS = ("archiv", "archive", "fotoarchiv", "photos", "fotos")
+
+
     def __init__(self):
         super().__init__()
         self.setWindowTitle(
             "PictureChronoSort — Foto- & Video-Organizer v6.0")
+
         # Fenstergröße auf max. 90 % der Bildschirmhöhe begrenzen
         try:
             screen = QApplication.primaryScreen().availableGeometry()
@@ -6321,22 +7523,19 @@ class MainWindow(QMainWindow):
             self.setGeometry(100, 100, max_w, max_h)
         except Exception:
             self.setGeometry(100, 100, 1100, 900)
+
         self.worker = None
         self.undo_worker = None
         self._current_phase = "Bereit"
         self._pending_fix = None
         self._pending_text = None
 
+        # ---- Drag & Drop auf das geöffnete Fenster aktivieren -------
+        self.setAcceptDrops(True)
+
         self._set_app_icon()
         self._init_ui()
         self._load_config()
-
-    def _set_app_icon(self):
-        icon_path = SCRIPT_DIR / APP_ICON_FILE
-        if icon_path.exists():
-            icon = QIcon(str(icon_path))
-            if not icon.isNull():
-                self.setWindowIcon(icon)
 
     def _init_ui(self):
         cfg = load_config()
@@ -6728,7 +7927,13 @@ class MainWindow(QMainWindow):
         # Optionen
         opt_group = QGroupBox("Optionen")
         self.opt_group = opt_group
+        # Hauptlayout: zwei Spalten nebeneinander
+        opt_main = QHBoxLayout()
+        opt_main.setSpacing(16)
+
+        # ---- Linke Spalte: bestehende Checkboxen (QFormLayout) ----
         ol = QFormLayout()
+        ol.setSpacing(6)
 
         self.filename_check = QCheckBox(
             "Datum aus Dateinamen (WhatsApp, Screenshots, …)")
@@ -6756,7 +7961,8 @@ class MainWindow(QMainWindow):
 
         self.keep_filename_text_check = QCheckBox(
             "Im Finder eingegebenen Text aus Dateinamen übernehmen "
-            "(z. B. 'Hallo Fasching' aus '2024-12-25_002813 Hallo Fasching.jpg')")
+            "(z. B. 'Hallo Fasching' aus "
+            "'2024-12-25_002813 Hallo Fasching.jpg')")
         self.keep_filename_text_check.setChecked(True)
         ol.addRow(self.keep_filename_text_check)
 
@@ -6770,8 +7976,71 @@ class MainWindow(QMainWindow):
         self.dup_action_combo.setCurrentIndex(1)
         ol.addRow("Duplikat-Aktion:", self.dup_action_combo)
 
-        opt_group.setLayout(ol)
+        opt_main.addLayout(ol, 3)
+
+        # ---- Rechte Spalte: Ordnerstruktur (Radiobuttons) ----
+        folder_box = QGroupBox("Ordnerstruktur")
+        folder_box.setStyleSheet(
+            "QGroupBox {"
+            "  color: #4ea1ff;"
+            "  border: 1px solid #3a3a3a;"
+            "  border-radius: 4px;"
+            "  margin-top: 10px;"
+            "  padding-top: 8px;"
+            "  padding-bottom: 8px;"
+            "  font-weight: bold;"
+            "}"
+            "QGroupBox::title {"
+            "  subcontrol-origin: margin;"
+            "  left: 10px;"
+            "  padding: 0 4px;"
+            "  background-color: #141414;"
+            "}"
+            "QRadioButton {"
+            "  color: #e0e0e0;"
+            "  background: transparent;"
+            "  padding: 2px;"
+            "}"
+        )
+        fl = QVBoxLayout(folder_box)
+        fl.setSpacing(6)
+
+        self.folder_mode_group = QButtonGroup(self)
+        self.radio_month_only = QRadioButton(
+            "Nur Monatsordner\n  (JJJJ/JJJJ-MM/)")
+        self.radio_month_only.setToolTip(
+            "Dateien werden nach Jahr und Monat sortiert:\n"
+            "  2024/\n"
+            "    2024-10/\n"
+            "      2024-10-02_084120 Bild.heic")
+        self.radio_month_day = QRadioButton(
+            "Monats- und Tagesordner\n  (JJJJ/JJJJ-MM/JJJJ-MM-TT/)")
+        self.radio_month_day.setToolTip(
+            "Zusätzlich pro Tag ein Unterordner:\n"
+            "  2024/\n"
+            "    2024-10/\n"
+            "      2024-10-02/\n"
+            "        2024-10-02_084120 Bild.heic\n"
+            "      2024-10-03/\n"
+            "        2024-10-03_111146 Bild.heic\n\n"
+            "Besonders nützlich für Urlaubsreisen mit vielen "
+            "Bildern pro Tag.")
+
+        self.folder_mode_group.addButton(self.radio_month_only, 0)
+        self.folder_mode_group.addButton(self.radio_month_day, 1)
+        self.radio_month_only.setChecked(True)  # Standard: bisheriges Verhalten
+        self.folder_mode_group.idToggled.connect(
+            self._on_folder_mode_changed)
+
+        fl.addWidget(self.radio_month_only)
+        fl.addWidget(self.radio_month_day)
+        fl.addStretch(1)
+
+        opt_main.addWidget(folder_box, 2)
+
+        opt_group.setLayout(opt_main)
         body_layout.addWidget(opt_group)
+
 
         # ---- Zeile 1: Hauptaktionen --------------------------------
         self.start_btn = QPushButton("Verarbeitung starten")
@@ -6874,6 +8143,13 @@ class MainWindow(QMainWindow):
         log_group.setLayout(ll)
         body_layout.addWidget(log_group, 1)
 
+    def _set_app_icon(self):
+        icon_path = SCRIPT_DIR / APP_ICON_FILE
+        if icon_path.exists():
+            icon = QIcon(str(icon_path))
+            if not icon.isNull():
+                self.setWindowIcon(icon)
+
     # ------------------------------------------------------------------
     def _show_guide(self):
         dlg = AnleitungDialog(self)
@@ -6914,6 +8190,23 @@ class MainWindow(QMainWindow):
         self.undo_btn.setVisible(True)
         self.cancel_btn.setVisible(True)
         self.clean_meta_btn.setVisible(mode in ("organize", "clean_metadata"))
+        # Ordnerstruktur nur im organize-Modus aktiv
+        if hasattr(self, "radio_month_only"):
+            is_organize = (mode == "organize")
+            self.radio_month_only.setEnabled(is_organize)
+            self.radio_month_day.setEnabled(is_organize)
+
+    def _on_folder_mode_changed(self, button_id: int, checked: bool):
+        """Wird aufgerufen, wenn ein Radiobutton in der Ordnerstruktur
+        umgeschaltet wird. Nur im organize-Modus relevant."""
+        if not checked:
+            return
+        mode = INDEX_MODE[self.mode_combo.currentIndex()]
+        if mode == "organize":
+            if button_id == 1:
+                logger.info("Ordnerstruktur: Monats- und Tagesordner")
+            else:
+                logger.info("Ordnerstruktur: nur Monatsordner")
 
     def _load_config(self):
         cfg = load_config()
@@ -6932,6 +8225,11 @@ class MainWindow(QMainWindow):
             idx_map = {"skip": 0, "move": 1, "trash": 2, "delete": 3}
             self.dup_action_combo.setCurrentIndex(
                 idx_map.get(cfg["dup_action"], 1))
+        use_day = bool(cfg.get("use_day_folders", False))
+        if use_day:
+            self.radio_month_day.setChecked(True)
+        else:
+            self.radio_month_only.setChecked(True)
         self._on_mode_change()
 
     def _save_config(self):
@@ -6947,15 +8245,159 @@ class MainWindow(QMainWindow):
             "remove_lp_mov": self.remove_lp_mov_check.isChecked(),
             "mode": INDEX_MODE[self.mode_combo.currentIndex()],
             "dup_action": dup_map[self.dup_action_combo.currentIndex()],
+            "use_day_folders": self.radio_month_day.isChecked(),
         })
 
     def _select_source(self):
         p = QFileDialog.getExistingDirectory(self, "Quellordner")
-        if p: self.source_line.setText(p)
+        if p:
+            self.source_line.setText(p)
 
     def _select_dest(self):
         p = QFileDialog.getExistingDirectory(self, "Zielordner")
-        if p: self.dest_line.setText(p)
+        if p:
+            self.dest_line.setText(p)
+
+    # ==================================================================
+    # Drag & Drop — Fenster
+    # ==================================================================
+    def dragEnterEvent(self, event):
+        """Akzeptiere Drops, wenn mind. ein Ordner oder eine Mediendatei
+        enthalten ist."""
+        mime = event.mimeData()
+        if not mime.hasUrls():
+            event.ignore()
+            return
+        for url in mime.urls():
+            if not url.isLocalFile():
+                continue
+            path = Path(url.toLocalFile())
+            if path.is_dir():
+                event.acceptProposedAction()
+                return
+            if path.suffix.lower() in self.SOURCE_EXTENSIONS:
+                event.acceptProposedAction()
+                return
+        event.ignore()
+
+    def dragMoveEvent(self, event):
+        event.acceptProposedAction()
+
+    def dropEvent(self, event):
+        mime = event.mimeData()
+        if not mime.hasUrls():
+            event.ignore()
+            return
+
+        folders = []
+        files = []
+        for url in mime.urls():
+            if not url.isLocalFile():
+                continue
+            p = Path(url.toLocalFile())
+            if p.is_dir():
+                folders.append(p)
+            elif p.is_file() and p.suffix.lower() in self.SOURCE_EXTENSIONS:
+                files.append(p)
+
+        if not folders and not files:
+            event.ignore()
+            return
+
+        # Dateien → Quelle (Elternordner), immer überschreiben
+        if files:
+            parent_dirs = {f.parent for f in files}
+            if len(parent_dirs) == 1:
+                src = parent_dirs.pop()
+                old = self.source_line.text().strip()
+                self.source_line.setText(str(src))
+                if old and old != str(src):
+                    self._append_log(
+                        f"Drag & Drop: Quelle ersetzt ({old} → {src})")
+                else:
+                    self._append_log(
+                        f"Drag & Drop: Quelle → {src}")
+            else:
+                try:
+                    common = Path(os.path.commonpath(
+                        [str(f.parent) for f in files]))
+                    self.source_line.setText(str(common))
+                    self._append_log(
+                        f"Drag & Drop: Quelle (gemeinsam) → {common}")
+                except ValueError:
+                    pass
+
+        # Ordner → Quelle (1 Ordner) bzw. Quelle+Ziel (≥2 Ordner)
+        if folders:
+            if len(folders) == 1:
+                self._apply_dropped_folder(folders[0])
+            else:
+                self.source_line.setText(str(folders[0]))
+                self.dest_line.setText(str(folders[1]))
+                self._append_log(f"Drag & Drop: Quelle → {folders[0]}")
+                self._append_log(f"Drag & Drop: Ziel   → {folders[1]}")
+                if len(folders) > 2:
+                    self._append_log(
+                        f"Drag & Drop: {len(folders) - 2} weitere "
+                        f"Ordner ignoriert (nur Quelle+Ziel möglich).")
+
+        try:
+            self._save_config()
+        except Exception as e:
+            self._append_log(f"Config-Speichern nach Drop: {e}")
+
+        event.acceptProposedAction()
+
+    def _apply_dropped_folder(self, folder: Path):
+        """Ein einzelner Ordner-Drop belegt IMMER die Quelle und
+        überschreibt einen ggf. vorhandenen alten Pfad. Das Ziel bleibt
+        unberührt, außer es ist leer — dann wird es belegt, falls die
+        Quelle schon belegt war (Heuristik)."""
+        old_src = self.source_line.text().strip()
+        old_dst = self.dest_line.text().strip()
+
+        # Neuer Ordner → Quelle. Immer.
+        self.source_line.setText(str(folder))
+
+        if old_src and old_src != str(folder):
+            self._append_log(
+                f"Drag & Drop: Quelle ersetzt ({old_src} → {folder})")
+        else:
+            self._append_log(f"Drag & Drop: Quelle → {folder}")
+
+        # Ziel nur füllen, wenn es leer ist UND der Ordner danach aussieht
+        # als sei er ein Archiv-Ziel (Heuristik). Sonst Finger weg.
+        if not old_dst:
+            name_lower = folder.name.lower()
+            if any(h in name_lower for h in self.DEST_HINTS):
+                self.dest_line.setText(str(folder))
+                self._append_log(
+                    f"Drag & Drop: Ziel   → {folder} (Namens-Heuristik)")
+
+    def _append_log(self, text: str):
+        """Kleine Hilfe, um DnD-Ereignisse sichtbar zu machen."""
+        try:
+            self.log_text.append(text)
+        except Exception:
+            print(text)
+
+    # ==================================================================
+    # Drag & Drop — App-Symbol (macOS Dock / Programmsymbol)
+    # ==================================================================
+    def handle_file_open_event(self, path: Path):
+        """Wird vom globalen Event-Filter aufgerufen, wenn ein Drop auf
+        das App-Symbol als QEvent.FileOpen ankommt."""
+        try:
+            if path.is_dir():
+                self._apply_dropped_folder(path)
+            elif path.is_file() and path.suffix.lower() in self.SOURCE_EXTENSIONS:
+                if not self.source_line.text().strip():
+                    self.source_line.setText(str(path.parent))
+                    self._append_log(
+                        f"App-Icon-Drop: Quelle → {path.parent}")
+            self._save_config()
+        except Exception as e:
+            self._append_log(f"App-Icon-Drop-Fehler: {e}")
 
     # ------------------------------------------------------------------
     def _prepare_worker_start(self):
@@ -7143,6 +8585,8 @@ class MainWindow(QMainWindow):
             text_data=text_data,
             clean_data=clean_data,
             keep_filename_text=self.keep_filename_text_check.isChecked(),
+            use_day_folders=(mode == "organize"
+                             and self.radio_month_day.isChecked()),
         )
         self.worker.log_message.connect(self._append_log)
         self.worker.progress_updated.connect(self._on_progress)
@@ -7436,7 +8880,7 @@ class MainWindow(QMainWindow):
                     f"Alle {total} Dateien haben plausible Datumswerte.",
                     kind=MessageDialog.INFO, buttons="ok",
                     log_path=log_dir,
-                ).exec_()
+                ).exec()
             else:
                 self.log_text.append(
                     f"{len(suspicious)} von {total} Dateien verdächtig:")
@@ -7620,7 +9064,7 @@ class MainWindow(QMainWindow):
                 self, "Verarbeitung abgeschlossen", msg,
                 kind=MessageDialog.INFO, buttons="ok",
                 log_path=log_dir_for_button,
-            ).exec_()
+            ).exec()
 
         # Wenn Kombi-Lauf: nach organize noch add_text im Zielordner starten
         combo = getattr(self, "_combo_pending_text", False)
@@ -7707,4 +9151,32 @@ if __name__ == "__main__":
 
     window = MainWindow()
     window.show()
-    sys.exit(app.exec_())
+
+    # =================================================================
+    # Globaler Event-Filter: fängt Drops auf das App-Symbol (macOS Dock)
+    # ab. macOS liefert diese als QEvent.Type.FileOpen an die App.
+    # =================================================================
+    class _FileOpenFilter(QObject):
+        """Filtert QEvent.FileOpen und leitet lokale Pfade an das
+        Hauptfenster weiter. Wird auf QApplication installiert."""
+        def __init__(self, main_window):
+            super().__init__()
+            self._win = main_window
+
+        def eventFilter(self, obj, event):
+            if event.type() == QEvent.Type.FileOpen:
+                try:
+                    url = event.url()
+                    if url.isLocalFile():
+                        self._win.handle_file_open_event(
+                            Path(url.toLocalFile()))
+                except Exception as e:
+                    print(f"FileOpen-Event-Fehler: {e}")
+                # Event nicht schlucken — andere Handler dürfen auch reagieren
+                return False
+            return super().eventFilter(obj, event)
+
+    _file_open_filter = _FileOpenFilter(window)
+    app.installEventFilter(_file_open_filter)
+
+    sys.exit(app.exec())

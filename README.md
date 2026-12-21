@@ -504,14 +504,46 @@ BinhDiez
 
 ---
 
-🙏 Danksagungen
 
-Diese App wäre ohne die folgenden Open-Source-Projekte nicht möglich:
+<details>
+<summary>🙏 Danksagungen</summary>
+ 
+PictureChronoSort wäre nicht möglich ohne die Arbeit vieler
+Open-Source-Projekte. Mein herzlicher Dank gilt den Entwicklerinnen
+und Entwicklern, die ihre Werkzeuge frei zur Verfügung stellen — und
+damit Projekte wie dieses überhaupt erst ermöglichen.
 
-* Qt / PyQt5 – GUI-Framework
-* ExifTool – Metadaten-Extraktion und -Manipulation
-* send2trash – Papierkorb-Unterstützung
-* Nominatim / OpenStreetMap – Reverse-Geocoding für GPS-Vorschläge
+### Besonderer Dank
+
+- **[ExifTool](https://exiftool.org/)** von Phil Harvey — das Rückgrat
+  dieser Anwendung. Ohne ExifTool gäbe es keine zuverlässige
+  Extraktion von Aufnahmedaten aus HEIC, MOV, JPEG und Co.
+
+- **[Qt](https://www.qt.io/)** und **[PySide6](https://doc.qt.io/qtforpython/)**
+  — das GUI-Framework, auf dem die gesamte Oberfläche aufbaut.
+  PySide6 macht diese in Python zugänglich.
+
+- **[PyInstaller](https://pyinstaller.org/)** — verwandelt das
+  Python-Skript in eine eigenständige macOS-App, die sich ohne
+  Python-Installation starten lässt. Die Bootloader-Exception macht
+  dies auch für nicht-GPL-Projekte möglich.
+
+### Weitere Werkzeuge und Bibliotheken
+
+- **Python** und die Python Software Foundation — für die Sprache,
+  in der PictureChronoSort geschrieben ist.
+- Die **Perl-Community** — ExifTool basiert auf Perl, einer Sprache,
+  die trotz ihres Alters nichts von ihrer Kraft verloren hat.
+
+
+### Lizenztexte
+
+Die vollständigen Lizenztexte aller mitgelieferten Komponenten liegen
+im Bundle unter `licenses/` sowie im Repository im Verzeichnis
+[`licenses/`](./licenses/). Eine zusammenfassende Übersicht steht in
+[`THIRD_PARTY_LICENSES.txt`](./THIRD_PARTY_LICENSES.txt).
+
+</details>
 
 ---
 

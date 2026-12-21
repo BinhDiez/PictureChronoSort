@@ -507,7 +507,8 @@ BinhDiez
 
 <details>
 <summary>🙏 Danksagungen</summary>
- 
+
+
 PictureChronoSort wäre nicht möglich ohne die Arbeit vieler
 Open-Source-Projekte. Mein herzlicher Dank gilt den Entwicklerinnen
 und Entwicklern, die ihre Werkzeuge frei zur Verfügung stellen — und
